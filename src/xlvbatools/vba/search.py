@@ -73,11 +73,7 @@ def search_vba(
     # Compile pattern
     flags = 0 if case_sensitive else re.IGNORECASE
     if regex:
-        try:
-            compiled = re.compile(pattern, flags)
-        except re.error as e:
-            logger.error(f"Invalid regex pattern: {e}")
-            return []
+        compiled = re.compile(pattern, flags)
     else:
         # Escape literal pattern for use with re.search
         compiled = re.compile(re.escape(pattern), flags)
@@ -86,7 +82,7 @@ def search_vba(
 
     for root, _, files in os.walk(src_dir):
         for fname in sorted(files):
-            if not fname.endswith(extensions):
+            if not fname.casefold().endswith(extensions):
                 continue
 
             filepath = os.path.join(root, fname)

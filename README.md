@@ -80,7 +80,9 @@ form.
 
 `project.snapshots()` returns a typed `SnapshotService`. It creates immutable
 `SnapshotRecord` values and persists metadata with atomic writes and
-crash-safe file locking.
+crash-safe file locking. Restores check the saved workbook and stage the VBA
+source before changing either live copy. Exported UserForms include their
+binary resources alongside the editable source.
 
 Only names in `xlvbatools.__all__` are public. The implementation subpackages
 are private worker backends and should not be used by application wrappers.
@@ -262,6 +264,7 @@ Documentation:
 - [Versioning and releases](docs/versioning.md)
 - [Machine-first CLI output](docs/cli-output.md)
 - [Testing](docs/testing.md)
+- [November 2026 code review](docs/code-review-2026-11-30.md)
 - [Test suite inventory and LFL audit](docs/test-suite-audit.md)
 - [Release validation](docs/release-validation.md)
 - [XL-18 shutdown investigation](docs/xl18-shutdown.md)

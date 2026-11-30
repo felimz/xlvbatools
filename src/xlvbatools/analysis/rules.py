@@ -5,7 +5,7 @@ Configurable rule definitions for the VBA linter. Each rule is a function
 that receives lines + context and yields VBAIssue instances.
 
 Built-in rules:
-    DS001  Dim after executable statement (VBA requires all Dim at top)
+    DS001  Dim after executable statement (declaration placement)
     CS001  Const after executable statement (same principle as DS001)
     LC001  Orphaned line continuation (missing space before _)
     SB001  Unbalanced Sub/Function...End blocks
@@ -64,10 +64,10 @@ VBA_RESERVED = {
 
 # Proc start patterns
 _PROC_START_RE = re.compile(
-    r"^(Public\s+|Private\s+|Friend\s+|Static\s+)?(Sub|Function|Property\s+(Get|Let|Set))\s+",
+    r"^(?:(?:Public|Private|Friend)\s+)?(?:Static\s+)?(?P<kind>Sub|Function|Property\s+(?:Get|Let|Set))\s+(?P<name>\w+)",
     re.IGNORECASE,
 )
-_PROC_END_RE = re.compile(r"^End\s+(Sub|Function|Property)", re.IGNORECASE)
+_PROC_END_RE = re.compile(r"^End\s+(Sub|Function|Property)\b", re.IGNORECASE)
 
 # Dim pattern
 _DIM_RE = re.compile(r"^\s*Dim\s+", re.IGNORECASE)
@@ -76,7 +76,7 @@ _DIM_AS_RE = re.compile(r"\bAs\s+\w+", re.IGNORECASE)
 # Other patterns
 _OPTION_EXPLICIT_RE = re.compile(r"^Option\s+Explicit", re.IGNORECASE)
 _MSGBOX_RE = re.compile(r"\bMsgBox\b", re.IGNORECASE)
-_ACTIVESHEET_RE = re.compile(r"\b(ActiveSheet|ActiveCell|ActiveWorkbook)\b")
+_ACTIVESHEET_RE = re.compile(r"\b(ActiveSheet|ActiveCell|ActiveWorkbook)\b", re.IGNORECASE)
 _LINE_CONT_RE = re.compile(r"[^ ]_\s*$")
 _INTEGER_DECL_RE = re.compile(r"\bAs\s+Integer\b", re.IGNORECASE)
 _CALL_RE = re.compile(r"^\s*Call\s+\w+", re.IGNORECASE)
@@ -103,11 +103,22 @@ _BLOCK_END_PATTERNS = [
 
 
 
+class _ModuleLines(list):
+    """Physical source with a reusable logical-line view for this rule pass."""
+
+    def __init__(self, lines):
+        super().__init__(lines)
+        self.logical = _get_logical_lines(lines)
+        self.statements = list(_iter_statements(self.logical))
+
+
 def _get_logical_lines(lines: List[str]) -> List[tuple[int, str]]:
     """Group physical lines ending with ' _' into logical lines.
 
     Returns a list of tuples: (original_line_num, joined_line_text)
     """
+    if isinstance(lines, _ModuleLines):
+        return lines.logical
     logical_lines = []
     current_parts = []
     start_line_num = None
@@ -116,10 +127,10 @@ def _get_logical_lines(lines: List[str]) -> List[tuple[int, str]]:
         line_rstrip = raw_line.rstrip()
 
         # Check if the line ends with continuation character ' _'
-        is_continuation = line_rstrip.endswith(" _")
+        is_continuation = line_rstrip.endswith(" _") and _strip_trailing_comment(line_rstrip) == line_rstrip
 
         # Strip the trailing continuation character if present
-        clean_line = line_rstrip[:-2] if is_continuation else line_rstrip
+        clean_line = line_rstrip[:-1] if is_continuation else line_rstrip
 
         if start_line_num is None:
             start_line_num = i
@@ -138,12 +149,18 @@ def _get_logical_lines(lines: List[str]) -> List[tuple[int, str]]:
     return logical_lines
 
 
+_SUFFIX_TYPES = {
+    "%": "Integer", "&": "Long", "@": "Currency", "!": "Single",
+    "#": "Double", "$": "String", "^": "LongLong",
+}
+
+
 def _parse_vba_declarations(line: str) -> List[tuple[str, str | None]]:
     """Parse a VBA declaration line (Dim, Private, Public, Const, Static, ReDim)
     and return a list of tuples: (var_name, var_type_or_none)
     """
     stripped = line.strip()
-    if re.match(
+    if _PROC_START_RE.match(stripped) or re.match(
         r"^(Public\s+|Private\s+|Friend\s+|Static\s+)?"
         r"(Sub|Function|Property|Type|Enum|Event|Declare)\s+",
         stripped,
@@ -151,12 +168,12 @@ def _parse_vba_declarations(line: str) -> List[tuple[str, str | None]]:
     ):
         return []
     m = re.match(
-        r"^(Dim|Private|Public|Static|ReDim|Const)\s+(.+)$", stripped, re.IGNORECASE
+        r"^(Dim|Private|Public|Global|Static|ReDim|Const)\s+(.+)$", stripped, re.IGNORECASE
     )
     if not m:
         return []
 
-    decl_body = m.group(2).strip()
+    decl_body = _code_tokens(m.group(2))
     if decl_body.lower().startswith("withevents "):
         decl_body = decl_body[len("withevents "):].strip()
     if decl_body.lower().startswith("const "):
@@ -172,10 +189,10 @@ def _parse_vba_declarations(line: str) -> List[tuple[str, str | None]]:
         var_match = re.match(r"^(\w+)", part)
         if var_match:
             var_name = var_match.group(1)
-            # Remove array parentheses
+            suffix = part[var_match.end():][:1]
             rest = re.sub(r"^\w+\s*\([^)]*\)", "", part).strip()
-            type_match = re.search(r"\bAs\s+(\w+)", rest, re.IGNORECASE)
-            var_type = type_match.group(1) if type_match else None
+            type_match = re.search(r"\bAs\s+(?:New\s+)?(\w+)", rest, re.IGNORECASE)
+            var_type = type_match.group(1) if type_match else _SUFFIX_TYPES.get(suffix)
             results.append((var_name, var_type))
     return results
 
@@ -256,25 +273,32 @@ def _procedure_parameters(signature: str) -> list[str]:
     return parameters
 
 
+_DeclarationScope = dict[str, list[tuple[str, int, dict[int, int]]]]
+
+
 def check_duplicate_declarations(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     """DV001: Duplicate names in one module or procedure scope."""
     issues: list[VBAIssue] = []
-    module_declarations: dict[str, tuple[str, int]] = {}
-    procedure_declarations: dict[str, tuple[str, int]] | None = None
+    # A declaration can appear in multiple mutually exclusive compiler branches.
+    module_declarations: _DeclarationScope = {}
+    procedure_declarations: _DeclarationScope | None = None
+    branch_path: dict[int, int] = {}
     procedure_name = ""
 
     def record(
         name: str,
         kind: str,
         line_num: int,
-        scope: dict[str, tuple[str, int]],
+        scope: _DeclarationScope,
     ) -> None:
         normalized = name.casefold()
-        previous = scope.get(normalized)
-        if previous is None:
-            scope[normalized] = (kind, line_num)
+        entries = scope.setdefault(normalized, [])
+        for previous_kind, previous_line, previous_path in entries:
+            if all(branch_path.get(key, arm) == arm for key, arm in previous_path.items()):
+                break
+        else:
+            entries.append((kind, line_num, branch_path.copy()))
             return
-        previous_kind, previous_line = previous
         location = (
             f"procedure '{procedure_name}'"
             if procedure_declarations is not None
@@ -292,132 +316,89 @@ def check_duplicate_declarations(rel_path: str, lines: List[str]) -> List[VBAIss
             ),
         ))
 
-    for line_num, raw_line in _get_logical_lines(lines):
-        uncommented = _strip_trailing_comment(raw_line)
-        for raw_statement in _split_colon_statements(uncommented):
-            statement = raw_statement.strip()
-            if not statement:
-                continue
-            if _PROC_START_RE.match(statement):
-                procedure_name = _extract_proc_name(statement)
-                procedure_declarations = {}
-                for parameter in _procedure_parameters(statement):
-                    record(parameter, "parameter", line_num, procedure_declarations)
-                continue
-            if _PROC_END_RE.match(statement):
-                procedure_declarations = None
-                procedure_name = ""
-                continue
+    for line_num, statement in _statements(lines):
+        if re.match(r"^#If\b", statement, re.I):
+            branch_path[line_num] = 0
+            continue
+        if branch_path and re.match(r"^#Else(?:If)?\b", statement, re.I):
+            branch_path[next(reversed(branch_path))] += 1
+            continue
+        if branch_path and re.match(r"^#End\s+If\b", statement, re.I):
+            branch_path.popitem()
+            continue
+        if _PROC_START_RE.match(statement):
+            procedure_name = _extract_proc_name(statement)
+            procedure_declarations = {}
+            for parameter in _procedure_parameters(statement):
+                record(parameter, "parameter", line_num, procedure_declarations)
+            continue
+        if _PROC_END_RE.match(statement):
+            procedure_declarations = None
+            procedure_name = ""
+            continue
 
-            # ReDim changes array storage; it is not a new declaration.
-            if re.match(r"^ReDim\b", statement, re.IGNORECASE):
-                continue
-            declarations = _parse_vba_declarations(statement)
-            target_scope = (
-                procedure_declarations
-                if procedure_declarations is not None
-                else module_declarations
-            )
-            kind = "local variable" if procedure_declarations is not None else "module variable"
-            if re.match(r"^(Public\s+|Private\s+)?Const\b|^Const\b", statement, re.IGNORECASE):
-                kind = "local constant" if procedure_declarations is not None else "module constant"
-            for name, _ in declarations:
-                record(name, kind, line_num, target_scope)
+        # ReDim changes array storage; it is not a new declaration.
+        if re.match(r"^ReDim\b", statement, re.IGNORECASE):
+            continue
+        declarations = _parse_vba_declarations(statement)
+        target_scope = (
+            procedure_declarations
+            if procedure_declarations is not None
+            else module_declarations
+        )
+        kind = "local variable" if procedure_declarations is not None else "module variable"
+        if re.match(r"^(Public\s+|Private\s+)?Const\b|^Const\b", statement, re.IGNORECASE):
+            kind = "local constant" if procedure_declarations is not None else "module constant"
+        for name, _ in declarations:
+            record(name, kind, line_num, target_scope)
 
     return issues
+
+
+def _late_declarations(lines, wanted):
+    procedure = None
+    saw_executable = False
+    for number, statement in _statements(lines):
+        start = _PROC_START_RE.match(statement)
+        if start:
+            procedure = start.group("name")
+            saw_executable = False
+        elif _PROC_END_RE.match(statement):
+            procedure = None
+        elif procedure and not statement.startswith("#"):
+            keyword = statement.split()[0].casefold()
+            if keyword in {"dim", "const", "static"}:
+                if saw_executable and keyword == wanted:
+                    yield number, procedure
+            else:
+                saw_executable = True
 
 
 def check_dim_after_exec(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     """DS001: Dim statement after executable code in a procedure."""
-    issues = []
-    in_proc = False
-    proc_name = ""
-    saw_exec = False
-
-    logical_lines = _get_logical_lines(lines)
-
-    for i, raw_line in logical_lines:
-        line = raw_line.strip()
-
-        if _PROC_START_RE.match(line):
-            in_proc = True
-            proc_name = _extract_proc_name(line)
-            saw_exec = False
-
-        if _PROC_END_RE.match(line):
-            in_proc = False
-            proc_name = ""
-            continue
-
-        if in_proc and _DIM_RE.match(line) and saw_exec:
-            issues.append(VBAIssue(
-                rule_id="DS001",
-                severity="WARNING",
-                module=rel_path,
-                line_num=i,
-                message=f"Dim after executable statement in procedure '{proc_name}'. "
-                        f"VBA allocates all local variables at procedure startup regardless of where they are placed, so declaring them inline is misleading. "
-                        f"ACTION: Move this declaration to the top of the '{proc_name}' procedure before any executable statements.",
-            ))
-
-        if in_proc and line and not _DIM_RE.match(line) and not line.startswith("'") and not line.lower().startswith("rem "):
-            if not line.startswith("ReDim ") and not _PROC_END_RE.match(line):
-                # Const is also a declaration -- don't count it as executable
-                if not re.match(r"^(Public\s+|Private\s+)?Const\s+", line, re.IGNORECASE):
-                    if not _PROC_START_RE.match(line):
-                        saw_exec = True
-
-    return issues
+    return [
+        VBAIssue(rule_id="DS001", severity="WARNING", module=rel_path, line_num=number,
+                 message=f"Dim after executable statement in procedure '{procedure}'. "
+                         "Group local declarations at the beginning of the procedure.")
+        for number, procedure in _late_declarations(lines, "dim")
+    ]
 
 
 def check_const_after_exec(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     """CS001: Const statement after executable code in a procedure."""
-    issues = []
-    in_proc = False
-    proc_name = ""
-    saw_exec = False
-    _const_re = re.compile(r"^(Public\s+|Private\s+)?Const\s+", re.IGNORECASE)
-
-    logical_lines = _get_logical_lines(lines)
-
-    for i, raw_line in logical_lines:
-        line = raw_line.strip()
-
-        if _PROC_START_RE.match(line):
-            in_proc = True
-            proc_name = _extract_proc_name(line)
-            saw_exec = False
-
-        if _PROC_END_RE.match(line):
-            in_proc = False
-            proc_name = ""
-            continue
-
-        if in_proc and _const_re.match(line) and saw_exec:
-            issues.append(VBAIssue(
-                rule_id="CS001",
-                severity="WARNING",
-                module=rel_path,
-                line_num=i,
-                message=f"Const after executable statement in procedure '{proc_name}'. "
-                        f"Like Dim, Const declarations belong at the top of a procedure for clarity. "
-                        f"ACTION: Move this Const to the top of the '{proc_name}' procedure before any executable statements.",
-            ))
-
-        if in_proc and line and not _DIM_RE.match(line) and not _const_re.match(line):
-            if not line.startswith("'") and not line.lower().startswith("rem "):
-                if not line.startswith("ReDim ") and not _PROC_END_RE.match(line):
-                    if not _PROC_START_RE.match(line):
-                        saw_exec = True
-
-    return issues
+    return [
+        VBAIssue(rule_id="CS001", severity="WARNING", module=rel_path, line_num=number,
+                 message=f"Const after executable statement in procedure '{procedure}'. "
+                         "Group local declarations at the beginning of the procedure.")
+        for number, procedure in _late_declarations(lines, "const")
+    ]
 
 
 def check_line_continuation(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     """LC001: Orphaned line continuation (no space before _)."""
     issues = []
     for i, raw_line in enumerate(lines, start=1):
-        line = raw_line.rstrip()
+        line = _strip_trailing_comment(raw_line)
         if line.endswith("_") and not line.endswith(" _"):
             # Skip if the underscore is inside a string
             if not _inside_string(line):
@@ -435,74 +416,99 @@ def check_line_continuation(rel_path: str, lines: List[str]) -> List[VBAIssue]:
 def check_unbalanced_blocks(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     """SB001: Unbalanced Sub/Function...End blocks."""
     issues = []
-    stack = []
-    logical_lines = _get_logical_lines(lines)
-
-    for i, raw_line in logical_lines:
-        line = raw_line.strip()
-        if _PROC_START_RE.match(line):
-            name = _extract_proc_name(line)
-            stack.append((i, name))
-        elif _PROC_END_RE.match(line):
-            if stack:
-                stack.pop()
-            else:
-                issues.append(VBAIssue(
-                    rule_id="SB001",
-                    severity="ERROR",
-                    module=rel_path,
-                    line_num=i,
-                    message="Mismatched closure: 'End Sub/Function' without a matching start statement. "
-                            "ACTION: Ensure all procedures open and close correctly, or remove this duplicate closure.",
-                ))
-
-    for start_line, name in stack:
-        issues.append(VBAIssue(
-            rule_id="SB001",
-            severity="ERROR",
-            module=rel_path,
-            line_num=start_line,
-            message=f"Unbalanced procedure: Sub/Function '{name}' lacks a corresponding 'End Sub' or 'End Function'. "
-                    f"ACTION: Append a matching closure statement at the end of the procedure.",
-        ))
-
+    opening = None
+    for i, statement in _statements(lines):
+        start = _PROC_START_RE.match(statement)
+        end = _PROC_END_RE.match(statement)
+        if start:
+            if opening:
+                issues.append(VBAIssue(rule_id="SB001", severity="ERROR", module=rel_path,
+                                       line_num=i, message=f"Procedure starts before '{opening[1]}' ends."))
+            opening = (i, start.group("name"), start.group("kind").split()[0])
+        elif end:
+            if opening is None:
+                issues.append(VBAIssue(rule_id="SB001", severity="ERROR", module=rel_path,
+                                       line_num=i, message=f"'{end.group()}' without a matching start statement."))
+            elif end.group(1).casefold() != opening[2].casefold():
+                issues.append(VBAIssue(rule_id="SB001", severity="ERROR", module=rel_path,
+                                       line_num=i, message=f"'{opening[1]}' requires 'End {opening[2]}', found '{end.group()}'."))
+            opening = None
+    if opening:
+        issues.append(VBAIssue(rule_id="SB001", severity="ERROR", module=rel_path,
+                               line_num=opening[0], message=f"Procedure '{opening[1]}' lacks a corresponding 'End {opening[2]}'."))
     return issues
+
+
+_USER_IF = re.compile(r"^If\s+(Not\s+)?Application\s*\.\s*UserControl\s+Then\b(.*)$", re.I)
+
+
+def _ui_statements(lines):
+    for number, line in _get_logical_lines(lines):
+        parts = _split_colon_statements(line)
+        for index, part in enumerate(parts):
+            code = _code_tokens(part)
+            if re.match(r"^If\b", code, re.I):
+                # All remaining statements on a single-line If belong to its arms.
+                yield number, _code_tokens(":".join(parts[index:]))
+                break
+            yield number, code
+
+
+def _unguarded_ui_calls(lines, pattern):
+    """Recognize simple interactive branches and procedure-level early exits."""
+    branches = []
+    loop_depth = 0
+    early_exit = False
+    for number, code in _ui_statements(lines):
+        if _PROC_START_RE.match(code) or _PROC_END_RE.match(code):
+            branches.clear()
+            loop_depth = 0
+            early_exit = False
+            continue
+        if re.match(r"^(For|Do|While|Select\s+Case)\b", code, re.I):
+            loop_depth += 1
+        elif re.match(r"^(Next|Loop|Wend|End\s+Select)\b", code, re.I):
+            loop_depth = max(0, loop_depth - 1)
+        if re.match(r"^End\s+If\b", code, re.I):
+            if branches:
+                branches.pop()
+            continue
+        if re.match(r"^Else(?:If)?\b", code, re.I) and branches:
+            prior = branches[-1]
+            branches[-1] = (not prior) if prior is not None and code.casefold() == "else" else None
+        guard = _USER_IF.match(code)
+        if guard and guard[2].strip():
+            body = guard[2].strip()
+            if (guard[1] and not branches and not loop_depth
+                    and re.fullmatch(r"Exit\s+(?:Sub|Function|Property)", body, re.I)):
+                early_exit = True
+            arms = re.split(r"\bElse\b", body, maxsplit=1, flags=re.I)
+            code = arms[0] if guard[1] else (arms[1] if len(arms) > 1 else "")
+        if not early_exit and True not in branches and pattern.search(code):
+            yield number
+        if re.match(r"^If\b.*\bThen$", code, re.I):
+            branches.append((not bool(guard[1])) if guard else None)
 
 
 def check_msgbox(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     """PF001: MsgBox calls (may cause hangs in headless mode)."""
     issues = []
-    logical_lines = _get_logical_lines(lines)
-    for i, raw_line in logical_lines:
-        line = raw_line.strip()
-        if line.startswith("'") or line.lower().startswith("rem "):
-            continue
-        if _MSGBOX_RE.search(line):
-            # Check if MsgBox is guarded with Application.UserControl in preceding 3 physical lines
-            is_guarded = False
-            for lookback in range(1, 4):
-                prev_idx = i - 1 - lookback
-                if prev_idx >= 0:
-                    prev_line = lines[prev_idx].strip()
-                    if "Application.UserControl" in prev_line:
-                        is_guarded = True
-                        break
-            if not is_guarded:
-                issues.append(VBAIssue(
-                    rule_id="PF001",
-                    severity="WARNING",
-                    module=rel_path,
-                    line_num=i,
-                    message="Interactive MsgBox call detected. Raw modal dialogs freeze headless COM automation runs because there is no desktop user to click OK. "
-                            "ACTION: Place an Application.UserControl guard before this line (e.g., 'If Not Application.UserControl Then Exit Sub') or write to a log file instead.",
-                ))
+    for i in _unguarded_ui_calls(lines, _MSGBOX_RE):
+        issues.append(VBAIssue(
+            rule_id="PF001",
+            severity="WARNING",
+            module=rel_path,
+            line_num=i,
+            message="Interactive MsgBox call detected. Raw modal dialogs freeze headless COM automation runs because there is no desktop user to click OK. "
+                    "ACTION: Place an Application.UserControl guard before this line (e.g., 'If Not Application.UserControl Then Exit Sub') or write to a log file instead.",
+        ))
     return issues
 
 
 def check_implicit_variant(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     """PF002: Dim or Const without explicit type (creates implicit Variant)."""
     issues = []
-    logical_lines = _get_logical_lines(lines)
+    logical_lines = _statements(lines)
     for i, raw_line in logical_lines:
         line = raw_line.strip()
         if line.startswith("'") or line.lower().startswith("rem "):
@@ -553,7 +559,7 @@ def check_active_refs(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     issues = []
     logical_lines = _get_logical_lines(lines)
     for i, raw_line in logical_lines:
-        line = raw_line.strip()
+        line = _code_tokens(raw_line)
         if line.startswith("'") or line.lower().startswith("rem "):
             continue
         match = _ACTIVESHEET_RE.search(line)
@@ -573,7 +579,7 @@ def check_block_declarations(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     """BK001: Local variable declaration inside control-flow or block structures."""
     issues = []
     in_proc = False
-    block_stack = []
+    block_stack: list[str] = []
 
     logical_lines = _get_logical_lines(lines)
 
@@ -647,7 +653,7 @@ def check_option_explicit(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     has_vars = False
     for line in lines:
         stripped = line.strip()
-        if _DIM_RE.match(stripped):
+        if _DIM_RE.match(stripped) or re.match(r"^(Set|Let|For\s+Each)\s+", stripped, re.I):
             has_vars = True
             break
         if re.match(r"^\w+\s*=", stripped) and not re.match(r"^(Sub|Function|Property|End|If|Do|For|While|Set|Let|Const|Dim|Public|Private|Option|Attribute)\b", stripped, re.IGNORECASE):
@@ -690,16 +696,7 @@ def check_one_declaration_per_line(rel_path: str, lines: List[str]) -> List[VBAI
             decl_body = m.group(2).strip()
             if re.match(r"^(Sub|Function|Property|Type|Enum|Const)\b", decl_body, re.IGNORECASE):
                 continue
-            paren_depth = 0
-            comma_count = 0
-            for char in decl_body:
-                if char == '(':
-                    paren_depth += 1
-                elif char == ')':
-                    paren_depth -= 1
-                elif char == ',' and paren_depth == 0:
-                    comma_count += 1
-            if comma_count > 0:
+            if len(_split_top_level_commas(_strip_trailing_comment(decl_body))) > 1:
                 issues.append(VBAIssue(
                     rule_id="SD002",
                     severity="STYLE",
@@ -716,7 +713,7 @@ def check_avoid_integer(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     issues = []
     logical_lines = _get_logical_lines(lines)
     for i, raw_line in logical_lines:
-        line = raw_line.strip()
+        line = _code_tokens(raw_line)
         if line.startswith("'") or line.lower().startswith("rem "):
             continue
         if _INTEGER_DECL_RE.search(line):
@@ -734,7 +731,7 @@ def check_avoid_integer(rel_path: str, lines: List[str]) -> List[VBAIssue]:
 def check_explicit_param_passing(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     """SD005: All procedure arguments must explicitly declare ByVal or ByRef."""
     issues = []
-    logical_lines = _get_logical_lines(lines)
+    logical_lines = _statements(lines)
     for i, raw_line in logical_lines:
         line = raw_line.strip()
         if line.startswith("'") or line.lower().startswith("rem "):
@@ -746,31 +743,11 @@ def check_explicit_param_passing(rel_path: str, lines: List[str]) -> List[VBAIss
                 params_str = line[first_paren + 1:last_paren].strip()
                 if not params_str:
                     continue
-                # Split params by comma, tracking nested parenthesis (for array dimensions)
-                params = []
-                current = []
-                paren_depth = 0
-                for char in params_str:
-                    if char == "(":
-                        paren_depth += 1
-                    elif char == ")":
-                        paren_depth -= 1
-                    if char == "," and paren_depth == 0:
-                        params.append("".join(current).strip())
-                        current = []
-                    else:
-                        current.append(char)
-                if current:
-                    params.append("".join(current).strip())
-
-                for param in params:
-                    if not param:
+                for param in _split_top_level_commas(params_str):
+                    param = param.strip()
+                    if not param or re.match(r"^ParamArray\b", param, re.IGNORECASE):
                         continue
-                    # Strip Optional / ParamArray prefix
-                    for prefix in ("optional ", "paramarray "):
-                        if param.lower().startswith(prefix):
-                            param = param[len(prefix):].strip()
-                            break
+                    param = re.sub(r"^Optional\s+", "", param, flags=re.IGNORECASE)
                     p_lower = param.lower()
                     if not (p_lower.startswith("byval ") or p_lower.startswith("byref ")):
                         p_name = param.split()[0] if param.split() else param
@@ -790,7 +767,7 @@ def check_explicit_access_modifiers(rel_path: str, lines: List[str]) -> List[VBA
     issues = []
     in_proc = False
     
-    logical_lines = _get_logical_lines(lines)
+    logical_lines = _statements(lines)
     for i, raw_line in logical_lines:
         line = raw_line.strip()
         if line.startswith("'") or line.lower().startswith("rem ") or not line:
@@ -857,7 +834,7 @@ def check_line_length(rel_path: str, lines: List[str]) -> List[VBAIssue]:
 def check_no_call_keyword(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     """SD014: Omit the Call keyword."""
     issues = []
-    logical_lines = _get_logical_lines(lines)
+    logical_lines = _statements(lines)
     for i, raw_line in logical_lines:
         line = raw_line.strip()
         if line.startswith("'") or line.lower().startswith("rem "):
@@ -920,8 +897,8 @@ def check_type_suffixes(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     """CL001: Obsolete type declaration suffixes."""
     issues = []
     for i, raw_line in enumerate(lines, start=1):
-        line = _strip_trailing_comment(raw_line)
-        if not re.match(r"^(Dim|Private|Public|Static|ReDim|Const)\b", line, re.IGNORECASE):
+        line = _code_tokens(raw_line)
+        if not re.match(r"^(Dim|Private|Public|Global|Static|ReDim|Const)\b", line, re.IGNORECASE):
             continue
         match = re.search(r"\b\w+([%&@!#$])", line)
         if match:
@@ -944,8 +921,7 @@ def check_fragile_selection(rel_path: str, lines: List[str]) -> List[VBAIssue]:
         re.IGNORECASE,
     )
     for i, raw_line in enumerate(lines, start=1):
-        line = _strip_trailing_comment(raw_line)
-        if selection_pattern.search(line):
+        if selection_pattern.search(_code_tokens(raw_line)):
             issues.append(VBAIssue(
                 rule_id="CL002",
                 severity="STYLE",
@@ -960,18 +936,20 @@ def check_silent_error_suppression(rel_path: str, lines: List[str]) -> List[VBAI
     """SF001: Silent error suppression with On Error Resume Next."""
     issues = []
     for i, raw_line in enumerate(lines, start=1):
-        line = _strip_trailing_comment(raw_line)
+        line = _code_tokens(raw_line)
         if re.match(r"^On\s+Error\s+Resume\s+Next", line, re.IGNORECASE):
             verified = False
             for offset in range(1, 6):
                 idx = i + offset - 1
                 if idx >= len(lines):
                     break
-                next_line = _strip_trailing_comment(lines[idx])
+                next_line = _code_tokens(lines[idx])
+                if _PROC_END_RE.match(next_line) or _PROC_START_RE.match(next_line):
+                    break
                 if re.match(r"^On\s+Error\s+", next_line, re.IGNORECASE):
                     verified = True
                     break
-                if "err." in next_line.lower() or "err" in next_line.lower():
+                if re.search(r"\bErr\b", next_line, re.IGNORECASE):
                     verified = True
                     break
             if not verified:
@@ -990,10 +968,10 @@ def check_unused_local_variables(rel_path: str, lines: List[str]) -> List[VBAIss
     issues = []
     in_proc = False
     proc_name = ""
-    proc_decls = []
-    proc_lines = []
+    proc_decls: list[tuple[int, str]] = []
+    proc_lines: list[tuple[int, str]] = []
 
-    logical_lines = _get_logical_lines(lines)
+    logical_lines = _statements(lines)
 
     def process_proc():
         if not proc_decls:
@@ -1061,7 +1039,7 @@ def check_empty_procedures(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     proc_start_line = 0
     proc_body_lines = 0
 
-    logical_lines = _get_logical_lines(lines)
+    logical_lines = _statements(lines)
     for i, raw_line in logical_lines:
         line = raw_line.strip()
         if _PROC_START_RE.match(line):
@@ -1115,7 +1093,7 @@ def check_double_spacing(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     logical_lines = _get_logical_lines(lines)
     in_proc = False
     proc_name = ""
-    alt_sequence = []
+    alt_sequence: list[int] = []
     last_was_blank = False
 
     for i, raw_line in logical_lines:
@@ -1273,7 +1251,7 @@ def check_error_handler(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     is_public = False
     has_error_handler = False
 
-    logical_lines = _get_logical_lines(lines)
+    logical_lines = _statements(lines)
 
     for i, raw_line in logical_lines:
         line = raw_line.strip()
@@ -1281,16 +1259,16 @@ def check_error_handler(rel_path: str, lines: List[str]) -> List[VBAIssue]:
         if _PROC_START_RE.match(line):
             # Check previous proc
             if in_proc and is_public and not has_error_handler:
-                if not _is_entry_point(proc_name) or True:  # Flag all public procs
-                    issues.append(VBAIssue(
-                        rule_id="EH001",
-                        severity="WARNING",
-                        module=rel_path,
-                        line_num=proc_start_line,
-                        message=f"Public procedure '{proc_name}' has no error handler. "
-                                f"Unhandled errors in COM automation become modal dialogs that hang headless sessions. "
-                                f"ACTION: Add 'On Error GoTo ErrHandler' at the top and an error handler block at the bottom.",
-                    ))
+                issues.append(VBAIssue(
+                    rule_id="EH001",
+                    severity="WARNING",
+                    module=rel_path,
+                    line_num=proc_start_line,
+                    message=f"Public procedure '{proc_name}' has no error handler. "
+                            f"Unhandled errors in COM automation become modal dialogs that hang headless sessions. "
+                            f"ACTION: Add 'On Error GoTo ErrHandler' at the top and an error handler block at the bottom.",
+                ))
+
 
             in_proc = True
             proc_name = _extract_proc_name(line)
@@ -1328,38 +1306,16 @@ def check_filedialog_guard(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     issues = []
     _fd_re = re.compile(r"\bApplication\.FileDialog\b|\bFileDialog\b", re.IGNORECASE)
 
-    logical_lines = _get_logical_lines(lines)
-    for i, raw_line in logical_lines:
-        line = raw_line.strip()
-        if line.startswith("'") or line.lower().startswith("rem "):
-            continue
-        if _fd_re.search(line):
-            # Scan backwards to the start of the current procedure for a UserControl guard
-            is_guarded = False
-            for prev_idx in range(i - 2, -1, -1):  # i is 1-indexed, so lines[i-2] is the preceding line
-                prev_line = lines[prev_idx].strip()
-                if "Application.UserControl" in prev_line:
-                    is_guarded = True
-                    break
-                if re.match(
-                    r"^\s*((?:Public\s+|Private\s+|Friend\s+)?(Sub|Function|Property\s+(Get|Let|Set)))\b",
-                    prev_line,
-                    re.IGNORECASE
-                ):
-                    break  # Stop search at procedure boundary
-
-            if not is_guarded:
-                issues.append(VBAIssue(
-                    rule_id="FD001",
-                    severity="WARNING",
-                    module=rel_path,
-                    line_num=i,
-                    message="Application.FileDialog call without UserControl guard. "
-                            "File dialogs freeze headless COM automation because there is no desktop user to interact. "
-                            "ACTION: Add 'If Not Application.UserControl Then Exit Sub' before this line.",
-                ))
-                break  # Only flag once per module to avoid noise
-
+    for i in _unguarded_ui_calls(lines, _fd_re):
+        issues.append(VBAIssue(
+            rule_id="FD001",
+            severity="WARNING",
+            module=rel_path,
+            line_num=i,
+            message="Application.FileDialog call without UserControl guard. "
+                    "File dialogs freeze headless COM automation because there is no desktop user to interact. "
+                    "ACTION: Add 'If Not Application.UserControl Then Exit Sub' before this line.",
+        ))
     return issues
 
 
@@ -1412,7 +1368,7 @@ def check_reserved_keywords(rel_path: str, lines: List[str]) -> List[VBAIssue]:
 def check_invalid_outside_procedure(rel_path: str, lines: List[str]) -> List[VBAIssue]:
     """IP001: Executable statements outside any Sub/Function/Property."""
     issues = []
-    logical_lines = _get_logical_lines(lines)
+    logical_lines = _statements(lines)
     in_procedure = False
     in_type_or_enum = False
 
@@ -1490,35 +1446,41 @@ def check_class_members(
         return []
 
     issues = []
-    logical_lines = _get_logical_lines(lines)
+    # VBA declarations are visible throughout their procedure. Index the
+    # declarations before checking references, including module-level fields.
+    statements = _statements(lines)
+    types_by_scope: dict[int, dict[str, str]] = {0: {}}
+    scope = 0
+    for number, statement in statements:
+        line = _code_tokens(statement)
+        if _PROC_START_RE.match(line):
+            scope = number
+            types_by_scope[scope] = {}
+            for param in re.finditer(r"\b(\w+)(?:\(\))?\s+As\s+(\w+)\b", line, re.I):
+                types_by_scope[scope][param[1].casefold()] = param[2].casefold()
+            for name in _procedure_parameters(statement):
+                types_by_scope[scope].setdefault(name.casefold(), "")
+        elif _PROC_END_RE.match(line):
+            scope = 0
+        else:
+            for name, type_name in _parse_vba_declarations(line):
+                types_by_scope[scope][name.casefold()] = (type_name or "").casefold()
 
-    # 1. Track local variable declaration types and procedure param types
-    var_types = {}
-    for i, raw_line in logical_lines:
-        line = raw_line.strip()
-        if line.startswith("'") or line.lower().startswith("rem "):
-            continue
-        for var_name, var_type in _parse_vba_declarations(line):
-            if var_type:
-                var_types[var_name.lower()] = var_type.lower()
-        # Parse procedure parameters
-        m = _PROC_START_RE.match(line)
-        if m:
-            for param_m in re.finditer(r"\b(\w+)\s+As\s+(\w+)\b", line, re.IGNORECASE):
-                var_types[param_m.group(1).lower()] = param_m.group(2).lower()
-
-    # 2. Scan for obj.Member references
+    scope = 0
     in_on_error_resume = False
-    for i, raw_line in logical_lines:
-        line = raw_line.strip()
-        if line.startswith("'") or line.lower().startswith("rem "):
-            continue
-
-        # Track On Error Resume Next scope
-        if re.match(r"On\s+Error\s+Resume\s+Next", line, re.IGNORECASE):
-            in_on_error_resume = True
-        if re.match(r"On\s+Error\s+GoTo\s+0", line, re.IGNORECASE):
+    for i, statement in statements:
+        line = _code_tokens(statement)
+        if _PROC_START_RE.match(line):
+            scope = i
             in_on_error_resume = False
+            continue
+        if _PROC_END_RE.match(line):
+            scope = 0
+            continue
+        if not scope:
+            continue
+        if re.match(r"On\s+Error\b", line, re.IGNORECASE):
+            in_on_error_resume = bool(re.match(r"On\s+Error\s+Resume\s+Next\b", line, re.I))
 
         for m in re.finditer(r"\b(\w+)\.(\w+)\b", line):
             obj_name = m.group(1).lower()
@@ -1529,27 +1491,26 @@ def check_class_members(
             if obj_name in skip:
                 continue
 
-            if obj_name in var_types:
-                cls_name = var_types[obj_name]
-                if cls_name in class_registry:
-                    cls_members = class_registry[cls_name]
-                    if member_name not in cls_members:
-                        if in_on_error_resume:
-                            issues.append(VBAIssue(
-                                rule_id="SM002",
-                                severity="ERROR",
-                                module=rel_path,
-                                line_num=i,
-                                message=f"On Error Resume Next does NOT protect against compile errors. '{m.group(1)}.{m.group(2)}' will fail at compile time because '{m.group(2)}' is not a member of class '{cls_name}'.",
-                            ))
-                        else:
-                            issues.append(VBAIssue(
-                                rule_id="SM001",
-                                severity="ERROR",
-                                module=rel_path,
-                                line_num=i,
-                                message=f"Invalid member call '{m.group(1)}.{m.group(2)}'. Member '{m.group(2)}' is not defined in class '{cls_name}'.",
-                            ))
+            cls_name = types_by_scope[scope].get(obj_name, types_by_scope[0].get(obj_name))
+            if cls_name in class_registry:
+                cls_members = class_registry[cls_name]
+                if member_name not in cls_members:
+                    if in_on_error_resume:
+                        issues.append(VBAIssue(
+                            rule_id="SM002",
+                            severity="ERROR",
+                            module=rel_path,
+                            line_num=i,
+                            message=f"On Error Resume Next does NOT protect against compile errors. '{m.group(1)}.{m.group(2)}' will fail at compile time because '{m.group(2)}' is not a member of class '{cls_name}'.",
+                        ))
+                    else:
+                        issues.append(VBAIssue(
+                            rule_id="SM001",
+                            severity="ERROR",
+                            module=rel_path,
+                            line_num=i,
+                            message=f"Invalid member call '{m.group(1)}.{m.group(2)}'. Member '{m.group(2)}' is not defined in class '{cls_name}'.",
+                        ))
 
     return issues
 
@@ -1607,10 +1568,11 @@ def run_all_rules(
         project_index: Immutable project-level symbol context used by rules
                        that resolve names across modules.
     """
+    lines = _ModuleLines(lines)
     disabled = set(disabled_rules or [])
     issues = []
     for rule_id, check_fn in ALL_RULES.items():
-        if rule_id in disabled:
+        if rule_id in disabled and (rule_id != "SM001" or "SM002" in disabled):
             continue
         # UV001 needs cross-module context
         if rule_id == "UV001" and project_index is not None:
@@ -1622,8 +1584,8 @@ def run_all_rules(
                 )
             )
         elif rule_id == "SM001":
-            registry = project_index.class_registry if project_index else None
-            issues.extend(check_fn(rel_path, lines, registry))
+            registry = project_index.class_registry_for(rel_path) if project_index else None
+            issues.extend(issue for issue in check_fn(rel_path, lines, registry) if issue.rule_id not in disabled)
         else:
             issues.extend(check_fn(rel_path, lines))
 
@@ -1631,7 +1593,7 @@ def run_all_rules(
     proc_map = {}
     current_proc = None
     for i, raw_line in enumerate(lines, start=1):
-        line = raw_line.strip()
+        line = _strip_trailing_comment(raw_line).strip()
         if _PROC_START_RE.match(line):
             current_proc = _extract_proc_name(line)
         proc_map[i] = current_proc
@@ -1650,21 +1612,29 @@ def run_all_rules(
 
 def _extract_proc_name(line: str) -> str:
     """Extract procedure name from a Sub/Function declaration line."""
-    # Strip access modifiers (case-insensitive since VBA is case-insensitive)
-    line_lower = line.lower()
-    for prefix in ("public ", "private ", "friend "):
-        if line_lower.startswith(prefix):
-            line = line[len(prefix):]
-            line_lower = line.lower()
-            break
-    # Strip Sub/Function/Property keyword
-    for kw in ("sub ", "function ", "property get ", "property let ", "property set "):
-        if line_lower.startswith(kw):
-            line = line[len(kw):]
-            break
-    # Extract name (before parenthesis or end of line)
-    name = line.split("(")[0].strip() if "(" in line else line.strip()
-    return name
+    match = _PROC_START_RE.match(line)
+    return match.group("name") if match else ""
+
+
+_STRING_LITERAL = re.compile(r'"(?:""|[^"])*"')
+
+
+def _code_tokens(line: str) -> str:
+    """Keep operators and identifiers while hiding quoted text and comments."""
+    return _STRING_LITERAL.sub('""', _strip_trailing_comment(line)).strip()
+
+
+def _statements(lines):
+    if isinstance(lines, _ModuleLines):
+        return lines.statements
+    return list(_iter_statements(_get_logical_lines(lines)))
+
+
+def _iter_statements(logical):
+    for line_num, line in logical:
+        for statement in _split_colon_statements(line):
+            if statement.strip():
+                yield line_num, statement.strip()
 
 
 def _inside_string(line: str) -> bool:
@@ -1701,7 +1671,8 @@ def _strip_trailing_comment(line: str) -> str:
             in_string = not in_string
         elif line[i] == "'" and not in_string:
             return line[:i].rstrip()
-        elif line[i:i+4].lower() == "rem " and not in_string:
+        elif (not in_string and line[i:i+4].lower() == "rem "
+                and (i == 0 or line[i - 1].isspace() or line[i - 1] == ":")):
             return line[:i].rstrip()
         i += 1
     return line.rstrip()
@@ -1751,148 +1722,59 @@ def _find_undeclared_variables_detailed(lines: List[str]) -> dict[str, set[tuple
 
     Returns dict of proc_name -> set of (var_name, first_line_num).
     """
-    result = {}
-    in_proc = False
-    proc_name = ""
-    proc_declared = set()  # lowercase names
-    proc_used = {}  # name -> first_line
+    statements = _statements(lines)
+    module_names: set[str] = set()
+    procedure = None
+    for _, statement in statements:
+        if _PROC_START_RE.match(statement):
+            procedure = statement
+        elif _PROC_END_RE.match(statement):
+            procedure = None
+        elif procedure is None:
+            module_names.update(name.casefold() for name, _ in _parse_vba_declarations(statement))
 
-    # First pass: collect module-level declarations (Public/Private/Dim outside procedures)
-    module_level_names = set()
-    in_any_proc = False
-    _mod_decl_re = re.compile(
-        r"^(Public|Private|Dim|Global)\s+", re.IGNORECASE
-    )
-    for raw_line in lines:
-        line = raw_line.strip()
-        if _PROC_START_RE.match(line):
-            in_any_proc = True
-        if _PROC_END_RE.match(line):
-            in_any_proc = False
-            continue
-        if not in_any_proc and _mod_decl_re.match(line):
-            # Skip Const at module level (handled separately)
-            if re.match(r"^(Public\s+|Private\s+)?Const\s+", line, re.IGNORECASE):
-                const_m = re.match(r"^(?:Public\s+|Private\s+)?Const\s+(\w+)", line, re.IGNORECASE)
-                if const_m:
-                    module_level_names.add(const_m.group(1).lower())
-            else:
-                for var_name, _ in _parse_vba_declarations(line):
-                    module_level_names.add(var_name.lower())
+    result: dict[str, set[tuple[str, int]]] = {}
+    declared = set()
+    used: dict[str, tuple[str, int]] = {}
 
-    for i, raw_line in enumerate(lines, start=1):
-        line = raw_line.strip()
+    def finish():
+        if procedure:
+            missing = {location for key, location in used.items() if key not in declared}
+            if missing:
+                result.setdefault(procedure, set()).update(missing)
 
-        if _PROC_START_RE.match(line):
-            # Process previous proc
-            if in_proc and proc_name:
-                undeclared = set()
-                for name, first_line in proc_used.items():
-                    if name.lower() not in proc_declared:
-                        undeclared.add((name, first_line))
-                if undeclared:
-                    result[proc_name] = undeclared
-
-            in_proc = True
-            proc_name = _extract_proc_name(line)
-            proc_declared = set(module_level_names)  # Seed with module-level declarations
-            proc_used = {}
-
-            # In VBA Functions and Property Gets, assigning to the function
-            # name is the return-value idiom (e.g., "MyFunc = 42").
-            # Treat the function name as implicitly declared.
-            line_lower = line.lower().lstrip()
-            for prefix in ("public ", "private ", "friend "):
-                if line_lower.startswith(prefix):
-                    line_lower = line_lower[len(prefix):]
-                    break
-            if line_lower.startswith("function ") or line_lower.startswith("property get "):
-                proc_declared.add(proc_name.lower())
-
-            # Extract parameter names as declared -- handle multi-line signatures
-            # Join continuation lines to get the full procedure declaration
-            full_sig = raw_line.rstrip()
-            line_idx = i - 1  # 0-based index into lines array
-            while full_sig.rstrip().endswith(" _") and line_idx + 1 < len(lines):
-                line_idx += 1
-                full_sig = full_sig.rstrip()[:-1] + " " + lines[line_idx].strip()
-            first_paren = full_sig.find("(")
-            last_paren = full_sig.rfind(")")
-            if first_paren != -1 and last_paren != -1:
-                params_str = full_sig[first_paren + 1:last_paren]
-                for param in params_str.split(","):
-                    param = param.strip()
-                    for prefix in ("optional ", "paramarray ", "byval ", "byref "):
-                        if param.lower().startswith(prefix):
-                            param = param[len(prefix):].strip()
-                    pname = param.split()[0] if param.split() else ""
-                    # Strip array brackets: shiftNodes() -> shiftNodes
-                    pname = pname.rstrip("()")
-                    if pname:
-                        proc_declared.add(pname.lower())
-            continue
-
-        if _PROC_END_RE.match(line):
-            if in_proc and proc_name:
-                undeclared = set()
-                for name, first_line in proc_used.items():
-                    if name.lower() not in proc_declared:
-                        undeclared.add((name, first_line))
-                if undeclared:
-                    result[proc_name] = undeclared
-            in_proc = False
-            proc_name = ""
-            proc_declared = set()
-            proc_used = {}
-            continue
-
-        if not in_proc:
-            continue
-
-        # Skip comments
-        if line.startswith("'") or line.lower().startswith("rem "):
-            continue
-
-        # VBA uses : as a statement separator. Split the line into sub-statements
-        # but respect string literals (colons inside strings are not separators).
-        sub_stmts = _split_colon_statements(line)
-
-        for sub_stmt in sub_stmts:
-            sub = sub_stmt.strip()
-            if not sub or sub.startswith("'"):
+    procedure = None
+    for number, statement in statements:
+        start = _PROC_START_RE.match(statement)
+        if start:
+            finish()
+            procedure = start.group("name")
+            declared = module_names.union(name.casefold() for name in _procedure_parameters(statement))
+            if start.group("kind").casefold() != "sub":
+                declared.add(procedure.casefold())
+            used = {}
+        elif _PROC_END_RE.match(statement):
+            finish()
+            procedure = None
+        elif procedure:
+            declarations = _parse_vba_declarations(statement)
+            if declarations:
+                declared.update(name.casefold() for name, _ in declarations)
                 continue
-
-            # Track declarations
-            if _DIM_RE.match(sub) or re.match(r"^(Public\s+|Private\s+)?Const\s+", sub, re.IGNORECASE):
-                for var_name, _ in _parse_vba_declarations(sub):
-                    proc_declared.add(var_name.lower())
-                # Also handle Const Name = Value
-                const_m = re.match(r"^(?:Public\s+|Private\s+)?Const\s+(\w+)", sub, re.IGNORECASE)
-                if const_m:
-                    proc_declared.add(const_m.group(1).lower())
-                continue
-
-            # Track assignments: variable = ...
-            assign_m = re.match(r"^(\w+)\s*=", sub)
-            if assign_m:
-                vname = assign_m.group(1)
-                vlow = vname.lower()
-                if (vlow not in VBA_RESERVED and vlow not in _VBA_BUILTINS
-                        and vlow not in proc_declared
-                        and vname not in proc_used):
-                    proc_used[vname] = i
-
-            # Track For loop variables: For x = ...
-            for_m = re.match(r"^For\s+(\w+)\s*=", sub, re.IGNORECASE)
-            if for_m:
-                vname = for_m.group(1)
-                vlow = vname.lower()
-                if (vlow not in VBA_RESERVED and vlow not in _VBA_BUILTINS
-                        and vlow not in proc_declared
-                        and vname not in proc_used):
-                    proc_used[vname] = i
-
+            match = re.match(
+                r"^(?:(?:Set|Let)\s+)?(\w+)\s*=|^For\s+(?:Each\s+)?(\w+)\s*(?:=|\s+In\b)",
+                statement, re.IGNORECASE,
+            )
+            if match:
+                name = match.group(1) or match.group(2)
+                key = name.casefold()
+                if key not in VBA_RESERVED and key not in _VBA_BUILTINS:
+                    used.setdefault(key, (name, number))
+    finish()
     return result
+
+
+_STATEMENT_TOKEN = re.compile(r'"(?:""|[^"])*"|\[[^\]]*\]|#[^#"\n]*#|:(?!=)')
 
 
 def _split_colon_statements(line: str) -> list[str]:
@@ -1901,18 +1783,15 @@ def _split_colon_statements(line: str) -> list[str]:
     In VBA, ':' separates multiple statements on one line, but colons
     inside string literals are not separators.
     """
+    # Consume whole literals before looking for a separator. This preserves
+    # date/time literals, bracketed names and VBA named arguments (name:=...).
     parts = []
-    current = []
-    in_string = False
-    for ch in line:
-        if ch == '"':
-            in_string = not in_string
-            current.append(ch)
-        elif ch == ':' and not in_string:
-            parts.append("".join(current))
-            current = []
-        else:
-            current.append(ch)
-    if current:
-        parts.append("".join(current))
+    start = 0
+    code = _strip_trailing_comment(line)
+    for match in _STATEMENT_TOKEN.finditer(code):
+        if match.group() == ":":
+            parts.append(code[start:match.start()])
+            start = match.end()
+    if start < len(code):
+        parts.append(code[start:])
     return parts

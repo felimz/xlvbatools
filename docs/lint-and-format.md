@@ -105,22 +105,22 @@ do not use them to suppress unexplained analyzer regressions.
 
 | ID | Severity | Detects |
 |:---|:---|:---|
-| DS001 | ERROR | `Dim` after executable code |
-| CS001 | ERROR | `Const` after executable code |
+| DS001 | WARNING | `Dim` after executable code |
+| CS001 | WARNING | `Const` after executable code |
 | LC001 | WARNING | Invalid or orphaned line continuation |
-| SB001 | ERROR | Unbalanced procedure or block terminator |
+| SB001 | ERROR | Missing or mismatched procedure terminator |
 | PF001 | WARNING | Interactive `MsgBox` in headless paths |
 | PF002 | WARNING | Implicit Variant declaration |
 | PF003 | WARNING | `ActiveSheet` or `ActiveCell` dependency |
-| OE001 | WARNING | Missing `Option Explicit` |
+| OE001 | ERROR | Missing `Option Explicit` |
 | UV001 | ERROR | Undeclared identifier, resolved with project scope |
 | DV001 | ERROR | Duplicate declaration in one VBA scope |
 | BK001 | WARNING | Misleading block-level declaration |
 | SD002 | STYLE | Multiple declarations on one line |
-| PF004 | STYLE | Obsolete `Integer` type |
+| PF004 | WARNING | Obsolete `Integer` type |
 | SD005 | STYLE | Missing `ByVal` or `ByRef` |
 | SD006 | STYLE | Missing procedure access modifier |
-| SD010 | STYLE | Line longer than the configured limit |
+| SD010 | STYLE | Line longer than 120 characters |
 | SD014 | STYLE | Obsolete `Call` keyword |
 | SC001 | WARNING | Hard-coded secret or credential |
 | SC002 | WARNING | Non-portable absolute path |
@@ -131,15 +131,23 @@ do not use them to suppress unexplained analyzer regressions.
 | FD001 | WARNING | `FileDialog` without a `UserControl` guard |
 | DC001 | WARNING | Unused local variable |
 | DC002 | WARNING | Empty procedure |
-| DC003 | WARNING | Entry-point-aware procedure with no incoming calls |
+| DC003 | WARNING | Private procedure with no statically recognized calls or event binding |
 | SD015 | STYLE | Consecutive blank lines |
 | SD016 | STYLE | Double-spaced code block |
-| RK001 | WARNING | Reserved keyword used as an identifier |
+| RK001 | ERROR | Reserved keyword used as an identifier |
 | IP001 | ERROR | Executable statement outside a procedure |
-| DP001 | ERROR | Duplicate public procedure across modules |
-| SM001 | WARNING | Unknown class or typed-object member |
-| SM002 | WARNING | Ambiguous class-member call requiring instance context |
+| DP001 | WARNING | Duplicate public procedure across modules |
+| SM001 | ERROR | Unknown member of a project-defined class |
+| SM002 | ERROR | Unknown class member under `On Error Resume Next` |
 | CT001 | ERROR | Excel/VBE compile-test failure |
+
+DP001 flags names shared by public procedures in different standard modules.
+Module-qualified calls are valid. Excel's compile check can confirm whether a
+particular unqualified reference is ambiguous. DC003 cannot resolve every
+callback or dynamically constructed macro name. Confirm callers before deleting
+a flagged procedure. The headless UI rules recognize direct `Application.UserControl`
+branches and procedure-level early exits. Custom guard functions and indirect
+calls can require inspection.
 
 Rules can be disabled through `[xlvbatools.lint].disabled_rules`. Prefer
 fixing analyzer context or code defects over suppressing project-wide symbols.

@@ -189,3 +189,34 @@ def test_file_and_live_workbook_loaders_share_project_resolution(tmp_path):
         ]
 
     assert signature(file_issues) == signature(live_issues) == []
+
+
+@pytest.mark.unit
+def test_dead_procedure_location_matches_between_file_and_live_sheet(tmp_path):
+    code = "Option Explicit\nPrivate Sub Orphan()\n    Debug.Print 1\nEnd Sub\n"
+    source = tmp_path / "sheets"
+    source.mkdir()
+    (source / "Sheet1.bas").write_text(code, encoding="utf-8")
+    offline = lint_files(str(tmp_path))
+    live = lint_workbook(str(tmp_path / "book.xlsm"), compile_test=False,
+                         _session=_FakeSession([_FakeComponent("Sheet1", code, Type=100)]))
+
+    def locations(issues):
+        return [(i.module, i.line_num) for i in issues if i.rule_id == "DC003"]
+
+    assert locations(offline) == locations(live) == [("sheets/Sheet1.bas", 2)]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("disabled, expected", [(["SM001"], ["SM002"]), (["SM002"], ["SM001"])])
+def test_disabled_member_rules_are_independent(disabled, expected):
+    model = _module("Model", "Private value As Long", kind=CLASS_MODULE, directory="classes", extension=".cls")
+    caller = _module("Caller", "Public Sub Run(ByVal m As Model)\nm.Missing\n"
+                     "On Error Resume Next\nm.Other\nEnd Sub")
+    issues, _ = lint_project_modules([model, caller], disabled_rules=disabled)
+    assert [i.rule_id for i in issues if i.rule_id.startswith("SM")] == expected
+
+
+@pytest.mark.unit
+def test_disabling_compile_rule_skips_compile_call(tmp_path):
+    assert lint_workbook(str(tmp_path / "book.xlsm"), ["CT001"], _session=_FakeSession([])) == []

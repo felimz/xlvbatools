@@ -840,3 +840,27 @@ def test_cli_resolves_config_paths_from_nested_directory(
     }
     assert request.timeout == 120.0
     assert (project / "logs").is_dir()
+
+
+@pytest.mark.integration
+def test_init_skips_excel_owner_file_and_detects_uppercase_workbook(tmp_path, monkeypatch, capsys):
+    from xlvbatools import Project
+    from xlvbatools.cli.main import main
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "~$Book.xlsm").touch()
+    (tmp_path / "Book.XLSM").touch()
+    main(["init"])
+    assert json.loads(capsys.readouterr().out)["data"]["used_default_workbook"] is False
+    assert Project.from_config().workbook == tmp_path / "Book.XLSM"
+
+
+@pytest.mark.integration
+def test_invalid_search_regex_returns_failure_envelope(tmp_path, monkeypatch, capsys):
+    from xlvbatools.cli.main import main
+
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as error:
+        main(["search", "[", "--regex", "--source", str(tmp_path)])
+    assert error.value.code == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "invalid_pattern"

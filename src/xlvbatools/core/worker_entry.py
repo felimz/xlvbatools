@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import datetime
+from decimal import Decimal
 import json
 import os
 import sys
@@ -19,7 +21,7 @@ def _json_default(value: Any) -> Any:
         return value.to_dict()
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return dataclasses.asdict(value)
-    if isinstance(value, Path):
+    if isinstance(value, (datetime.date, Decimal, Path)):
         return str(value)
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
@@ -110,6 +112,7 @@ def _session_result(
         allow_macro_execution=(
             operation == "lint_workbook"
             and bool(arguments.get("compile_test", True))
+            and "CT001" not in (arguments.get("disabled_rules") or ())
         ),
         on_excel_started=reporter.excel_started,
     )
@@ -150,6 +153,8 @@ def _session_result(
                         workbook_path,
                         arguments["source_dir"],
                         component,
+                        snapshots_dir=arguments.get("snapshots_dir"),
+                        backup_limit=arguments.get("backup_limit", 5),
                         backup=arguments.get("backup", True),
                         _session=session,
                         _raise_on_error=True,
@@ -161,6 +166,7 @@ def _session_result(
                         arguments["source_dir"],
                         backup=arguments.get("backup", True),
                         dry_run=False,
+                        snapshots_dir=arguments.get("snapshots_dir"),
                         backup_limit=arguments.get("backup_limit", 5),
                         _session=session,
                         _raise_on_error=True,
@@ -298,7 +304,7 @@ def _dispatch(
         )
         envelope_keys = {
             "success", "phase", "primary_error", "error_type", "traceback",
-            "dialog_events", "cleanup", "excel_pid", "elapsed_seconds",
+            "dialog_events", "cleanup", "excel_pid", "elapsed_seconds", "com_error",
         }
         operation_data = {
             key: value for key, value in result.items()

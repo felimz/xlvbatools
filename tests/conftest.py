@@ -25,6 +25,8 @@ LIVE_EXCEL_FIXTURES = frozenset({
     "compile_error_workbook",
     "duplicate_declaration_workbook",
     "startup_event_workbook",
+    "userform_workbook",
+    "qualified_lint_workbook",
 })
 SMOKE_EXCEL_FIXTURES = frozenset({"minimal_workbook"})
 
@@ -183,6 +185,11 @@ def duplicate_declaration_workbook(
 
 
 @pytest.fixture
+def userform_workbook(tmp_path):
+    return _build_workbook("userform", tmp_path / "userform.xlsm")
+
+
+@pytest.fixture
 def startup_event_workbook(tmp_path):
     path = tmp_path / "startup_event.xlsm"
     marker = tmp_path / "workbook_open_ran.txt"
@@ -244,3 +251,8 @@ End Property
     path = temp_vba_source / "classes" / "clsTest.cls"
     path.write_text(content, encoding="utf-8")
     return path
+
+
+@pytest.fixture
+def qualified_lint_workbook(tmp_path):
+    return _build_workbook("qualified_lint", tmp_path / "qualified.xlsm")

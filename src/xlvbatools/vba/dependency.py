@@ -19,18 +19,29 @@ import os
 import re
 from dataclasses import dataclass, field
 from typing import List, Dict, Set
+from collections import defaultdict
+
+from xlvbatools.analysis.project_context import STANDARD_MODULE, VBAModuleSource, module_kind_from_path
+from xlvbatools.vba._io import read_vba_lines
 
 logger = logging.getLogger(__name__)
 
 # Patterns
 _PROC_DEF_RE = re.compile(
-    r"^(Public\s+|Private\s+|Friend\s+)?"
+    r"^(Public\s+|Private\s+|Friend\s+)?(?:Static\s+)?"
     r"(Sub|Function|Property\s+(?:Get|Let|Set))\s+"
     r"(\w+)",
     re.IGNORECASE,
 )
 
-_CALL_RE = re.compile(r"\b(\w+)\s*(?:\(|$)", re.IGNORECASE)
+# Retain explicit module qualifiers for both statement and expression calls.
+_CALL_RE = re.compile(
+    r"(?:(?:^|:|\bThen\b|\bElse\b)\s*(?:Call\s+)?"
+    r"(?P<statement>(?:\w+\.)?\w+)(?=\s|$|\()|"
+    r"(?<![\w.])(?P<expression>(?:\w+\.)?\w+)\s*(?=\(|$))",
+    re.IGNORECASE,
+)
+
 
 # Common VBA built-in functions to exclude from the graph
 _BUILTINS = {
@@ -98,7 +109,7 @@ class CallGraph:
 
 def build_call_graph(
     source_dir: str,
-    extensions: tuple = (".bas", ".cls"),
+    extensions: tuple = (".bas", ".cls", ".frm"),
 ) -> CallGraph:
     """
     Build a call dependency graph from VBA source files.
@@ -114,90 +125,93 @@ def build_call_graph(
         The constructed call graph.
     """
     src_dir = os.path.abspath(source_dir)
+    modules = []
+    for root, _, files in os.walk(src_dir):
+        for fname in sorted(files):
+            if fname.casefold().endswith(extensions):
+                path = os.path.join(root, fname)
+                relative = os.path.relpath(path, src_dir)
+                modules.append(VBAModuleSource.create(
+                    name=os.path.splitext(fname)[0], rel_path=relative,
+                    module_kind=module_kind_from_path(relative), lines=read_vba_lines(path),
+                ))
+    return _module_call_graph(modules)
+
+
+def _module_call_graph(modules: list[VBAModuleSource]) -> CallGraph:
+    """Index definitions first, then resolve calls against the same source snapshot."""
     graph = CallGraph()
+    qualified = {}
+    public = defaultdict(set)
 
-    # Pass 1: Collect all procedure definitions
-    all_proc_names = set()  # lowercase names for matching
+    for source in modules:
+        module = source.name
+        graph.modules.add(module)
+        for i, line in enumerate(source.lines, start=1):
+            stripped = line.strip()
+            m = _PROC_DEF_RE.match(stripped)
+            if m:
+                access = (m.group(1) or "Public").strip()
+                kind = m.group(2).strip()
+                name = m.group(3)
+                qname = f"{module}.{name}"
 
-    for root, _, files in os.walk(src_dir):
-        for fname in sorted(files):
-            if not fname.endswith(extensions):
+                graph.procedures[qname] = ProcedureInfo(
+                    name=name,
+                    module=module,
+                    kind=kind,
+                    access=access,
+                    line_num=i,
+                )
+                qualified[qname.casefold()] = qname
+                if access.casefold() == "public" and source.module_kind == STANDARD_MODULE:
+                    public[name.casefold()].add(qname)
+
+    for source in modules:
+        module = source.name
+        current_proc = None
+        for line in source.lines:
+            stripped = line.strip()
+
+            # Track current procedure
+            m = _PROC_DEF_RE.match(stripped)
+            if m:
+                current_proc = f"{module}.{m.group(3)}"
                 continue
-            filepath = os.path.join(root, fname)
-            module = os.path.splitext(fname)[0]
-            graph.modules.add(module)
 
-            lines = _read_lines(filepath)
-            for i, line in enumerate(lines, start=1):
-                stripped = line.strip()
-                m = _PROC_DEF_RE.match(stripped)
-                if m:
-                    access = (m.group(1) or "Public").strip()
-                    kind = m.group(2).strip()
-                    name = m.group(3)
-                    qname = f"{module}.{name}"
-
-                    graph.procedures[qname] = ProcedureInfo(
-                        name=name,
-                        module=module,
-                        kind=kind,
-                        access=access,
-                        line_num=i,
-                    )
-                    all_proc_names.add(name.lower())
-
-    # Pass 2: Find call sites
-    for root, _, files in os.walk(src_dir):
-        for fname in sorted(files):
-            if not fname.endswith(extensions):
+            if re.match(r"^End\s+(Sub|Function|Property)", stripped, re.IGNORECASE):
+                current_proc = None
                 continue
-            filepath = os.path.join(root, fname)
-            module = os.path.splitext(fname)[0]
 
-            lines = _read_lines(filepath)
-            current_proc = None
+            if current_proc is None:
+                continue
 
-            for line in lines:
-                stripped = line.strip()
+            # Skip comments
+            if stripped.startswith("'") or stripped.lower().startswith("rem "):
+                continue
 
-                # Track current procedure
-                m = _PROC_DEF_RE.match(stripped)
-                if m:
-                    current_proc = f"{module}.{m.group(3)}"
+            # Find potential call sites
+            # Remove string literals to avoid false positives
+            clean = _remove_strings(stripped)
+
+            # Remove inline comments starting with ' to prevent matching calls in comments
+            clean = clean.partition("'")[0]
+            clean = re.split(r"(?:^|:)\s*Rem\b", clean, maxsplit=1, flags=re.I)[0]
+
+            for match in _CALL_RE.finditer(clean):
+                callee = match.group("statement") or match.group("expression")
+                key = callee.casefold()
+                if key in _BUILTINS:
                     continue
-
-                if re.match(r"^End\s+(Sub|Function|Property)", stripped, re.IGNORECASE):
-                    current_proc = None
-                    continue
-
-                if current_proc is None:
-                    continue
-
-                # Skip comments
-                if stripped.startswith("'") or stripped.lower().startswith("rem "):
-                    continue
-
-                # Find potential call sites
-                # Remove string literals to avoid false positives
-                clean = _remove_strings(stripped)
-
-                # Remove inline comments starting with ' to prevent matching calls in comments
-                if "'" in clean:
-                    clean = clean.split("'", 1)[0]
-
-                for match in _CALL_RE.finditer(clean):
-                    callee = match.group(1)
-                    if callee.lower() in _BUILTINS:
-                        continue
-                    if callee.lower() not in all_proc_names:
-                        continue
-
-                    # Find the callee's qualified name
-                    callee_qname = _resolve_callee(callee, graph.procedures)
-                    if callee_qname and callee_qname != current_proc:
-                        if current_proc in graph.procedures:
-                            graph.procedures[current_proc].calls.add(callee_qname)
-                            graph.edges.append((current_proc, callee_qname))
+                if "." in key:
+                    callee_qname = qualified.get(key)
+                else:
+                    callee_qname = qualified.get(f"{module}.{callee}".casefold())
+                    if callee_qname is None and len(public[key]) == 1:
+                        callee_qname = next(iter(public[key]))
+                if callee_qname and callee_qname != current_proc:
+                    graph.procedures[current_proc].calls.add(callee_qname)
+                    graph.edges.append((current_proc, callee_qname))
 
     # Deduplicate edges
     graph.edges = sorted(set(graph.edges))
@@ -262,29 +276,6 @@ def render_dot(graph: CallGraph) -> str:
 
 # ── Helpers ──
 
-def _read_lines(filepath: str) -> list[str]:
-    from xlvbatools.vba._io import read_vba_lines
-    return read_vba_lines(filepath)
-
-
 def _remove_strings(line: str) -> str:
     """Remove string literals from a VBA line."""
     return re.sub(r'"[^"]*"', '""', line)
-
-
-def _resolve_callee(name: str, procedures: dict) -> str | None:
-    """Resolve a callee name to its qualified name."""
-    # Exact match (module.name already)
-    if name in procedures:
-        return name
-    # Search by unqualified name
-    matches = [qn for qn, p in procedures.items() if p.name.lower() == name.lower()]
-    if len(matches) == 1:
-        return matches[0]
-    if len(matches) > 1:
-        # Prefer public procedures
-        public = [qn for qn in matches if procedures[qn].access.lower() == "public"]
-        if len(public) == 1:
-            return public[0]
-        return matches[0]  # Ambiguous, pick first
-    return None

@@ -71,7 +71,8 @@ def run_init(args) -> InitOutput:
         )
 
     # Determine workbook path
-    workbook = args.workbook or _find_workbook()
+    detected = None if args.workbook else _find_workbook()
+    workbook = args.workbook or detected or "workbook.xlsm"
 
     # Write config file
     content = TEMPLATE_TOML.format(workbook=workbook.replace("\\", "/"))
@@ -100,16 +101,16 @@ def run_init(args) -> InitOutput:
         workbook=workbook,
         directories=tuple(os.path.abspath(path) for path in directories),
         agents_status=agents_status,
-        used_default_workbook=workbook == "workbook.xlsm",
+        used_default_workbook=args.workbook is None and detected is None,
     )
 
 
-def _find_workbook() -> str:
+def _find_workbook() -> str | None:
     """Look for a .xlsm file in the current directory."""
-    for f in os.listdir("."):
-        if f.endswith(".xlsm"):
-            return f
-    return "workbook.xlsm"
+    for path in sorted(Path.cwd().iterdir()):
+        if path.suffix.casefold() == ".xlsm" and not path.name.startswith("~$") and path.is_file():
+            return path.name
+    return None
 
 
 def install_agents_template(

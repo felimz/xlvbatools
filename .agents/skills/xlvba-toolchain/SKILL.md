@@ -44,6 +44,10 @@ while `--text` and `--table` are explicit presentation choices.
 10. Fail:     xlvba snapshot restore latest
 ```
 
+Keep each exported UserForm's `.frm` and `.frx` together. A missing manifest
+component makes the injection preview fail. For restores, a missing source
+archive or a checksum error is reported through `SnapshotError`.
+
 ## CLI quick reference
 
 | Command | Purpose |

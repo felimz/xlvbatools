@@ -19,7 +19,7 @@ import os
 from contextlib import nullcontext
 
 from xlvbatools.core.session import ExcelSession
-from xlvbatools.vba.constants import VBE_HEADER_STRIP_RE as _VBE_HEADER_RE
+from xlvbatools.vba.constants import VB_COMP_TYPES, VBE_ATTRIBUTE_RE, designer_preamble_length
 
 logger = logging.getLogger(__name__)
 
@@ -126,14 +126,17 @@ def diff_component(
                 comp = c
                 break
 
-        if comp is None:
-            return None
-
-        wb_lines = _get_component_code(comp)
-
-        # Find source file
         source_files = _scan_source_files(src_dir)
         src_path = source_files.get(component_name.lower())
+        if comp is None:
+            if src_path is None:
+                return None
+            return {
+                "name": component_name, "status": "missing_workbook", "comparison": comparison,
+                "lines_added": 0, "lines_removed": 0,
+            }
+
+        wb_lines = _get_component_code(comp)
 
         if src_path is None:
             return {
@@ -309,50 +312,32 @@ def _get_component_code(comp) -> list[str]:
         return []
 
     code = cm.Lines(1, total)
-    lines = code.split("\r\n") if "\r\n" in code else code.split("\n")
-
-    # Strip VBE header lines for clean comparison
-    stripped = [line for line in lines if not _VBE_HEADER_RE.match(line)]
-
-    # Remove leading/trailing blank lines
-    while stripped and not stripped[0].strip():
-        stripped.pop(0)
-    while stripped and not stripped[-1].strip():
-        stripped.pop()
-
-    return stripped
+    return _comparison_lines(code.splitlines())
 
 
 def _read_source_file(filepath: str, vbe_type: int) -> list[str]:
-    """Read a source file, stripping VBE headers for clean comparison."""
     from xlvbatools.vba._io import read_vba_text
-    content = read_vba_text(filepath)
-    lines = content.split("\n")
+    lines = read_vba_text(filepath).splitlines()
+    return _comparison_lines(lines[designer_preamble_length(lines):])
 
-    # Strip \r from line endings
-    lines = [line.rstrip("\r") for line in lines]
 
-    # Strip VBE headers
-    stripped = [line for line in lines if not _VBE_HEADER_RE.match(line)]
-
-    # Remove leading/trailing blank lines
-    while stripped and not stripped[0].strip():
-        stripped.pop(0)
-    while stripped and not stripped[-1].strip():
-        stripped.pop()
-
-    return stripped
+def _comparison_lines(lines: list[str]) -> list[str]:
+    lines = [line for line in lines if not VBE_ATTRIBUTE_RE.match(line)]
+    start = next((i for i, line in enumerate(lines) if line.strip()), len(lines))
+    while len(lines) > start and not lines[-1].strip():
+        lines.pop()
+    return lines[start:]
 
 
 def _scan_source_files(source_dir: str) -> dict[str, str]:
     """Build a lowercase name -> filepath mapping from the source directory."""
     files = {}
-    for subdir in ("modules", "classes", "sheets"):
-        dir_path = os.path.join(source_dir, subdir)
+    for info in VB_COMP_TYPES.values():
+        dir_path = os.path.join(source_dir, info["dir"])
         if not os.path.isdir(dir_path):
             continue
         for fname in os.listdir(dir_path):
-            if fname.endswith((".bas", ".cls")):
+            if fname.casefold().endswith(info["ext"]):
                 name = os.path.splitext(fname)[0]
                 files[name.lower()] = os.path.join(dir_path, fname)
     return files

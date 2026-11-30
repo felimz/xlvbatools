@@ -15,13 +15,10 @@ import logging
 import os
 import re
 
-from xlvbatools.vba.constants import VBE_HEADER_FORMAT_RE as _VBE_HEADER
+from xlvbatools.analysis.rules import _strip_trailing_comment
+from xlvbatools.vba.constants import VBE_ATTRIBUTE_RE, designer_preamble_length
 
 logger = logging.getLogger(__name__)
-
-# Indentation config
-INDENT_SIZE = 4
-INDENT = " " * INDENT_SIZE
 
 # Patterns that increase indent (next line)
 _INDENT_INCREASE = re.compile(
@@ -30,7 +27,7 @@ _INDENT_INCREASE = re.compile(
     re.IGNORECASE,
 )
 _IF_THEN_BLOCK = re.compile(r"^If\b.*\bThen\s*$", re.IGNORECASE)
-_ELSE = re.compile(r"^(Else|ElseIf\b)", re.IGNORECASE)
+_ELSE = re.compile(r"^(Else|ElseIf)\b", re.IGNORECASE)
 _SELECT_CASE = re.compile(r"^Select\s+Case\b", re.IGNORECASE)
 _CASE = re.compile(r"^Case\b", re.IGNORECASE)
 _FOR_LOOP = re.compile(r"^For\s+", re.IGNORECASE)
@@ -46,17 +43,6 @@ _INDENT_DECREASE = re.compile(
     r"Next\b|Loop\b|Wend\b)",
     re.IGNORECASE,
 )
-
-# Module-level declarations (no indent)
-_MODULE_LEVEL = re.compile(
-    r"^(Option\s+|Public\s+Const\s+|Private\s+Const\s+|"
-    r"Public\s+Declare\s+|Private\s+Declare\s+|"
-    r"Public\s+Enum\s+|Private\s+Enum\s+|"
-    r"Public\s+Type\s+|Private\s+Type\s+|"
-    r"Dim\s+|Public\s+|Private\s+|#)",
-    re.IGNORECASE,
-)
-
 
 def format_vba(source: str, indent_size: int = 4) -> str:
     """
@@ -74,14 +60,16 @@ def format_vba(source: str, indent_size: int = 4) -> str:
     str
         Formatted VBA source code.
     """
+    if indent_size < 0:
+        raise ValueError("indent_size must be non-negative")
     indent_str = " " * indent_size
     lines = source.split("\n")
-    output = []
+    header_end = designer_preamble_length(lines)
+    output = lines[:header_end]
     indent_level = 0
-    in_proc = False
     prev_blank = False
 
-    for raw_line in lines:
+    for raw_line in lines[header_end:]:
         line = raw_line.rstrip()
         stripped = line.strip()
 
@@ -94,7 +82,7 @@ def format_vba(source: str, indent_size: int = 4) -> str:
         prev_blank = False
 
         # VBE header lines: preserve as-is
-        if _VBE_HEADER.match(stripped):
+        if VBE_ATTRIBUTE_RE.match(stripped):
             output.append(line)
             continue
 
@@ -112,21 +100,13 @@ def format_vba(source: str, indent_size: int = 4) -> str:
         else:
             current_indent = indent_level
 
-        # Apply indentation
-        if indent_level == 0 and not in_proc:
-            # Module-level: no indent
-            formatted_line = stripped
-        else:
-            formatted_line = (indent_str * current_indent) + stripped
-
-        output.append(formatted_line)
+        output.append((indent_str * current_indent) + stripped)
 
         # Check for indent increase AFTER applying indent
         if _INDENT_INCREASE.match(stripped):
             indent_level += 1
-            in_proc = True
 
-        if _IF_THEN_BLOCK.match(stripped):
+        if _IF_THEN_BLOCK.match(_strip_trailing_comment(stripped)):
             indent_level += 1
         elif _SELECT_CASE.match(stripped):
             indent_level += 1
@@ -149,7 +129,6 @@ def format_vba(source: str, indent_size: int = 4) -> str:
 
         # Track proc exit
         if re.match(r"^End\s+(Sub|Function|Property)", stripped, re.IGNORECASE):
-            in_proc = False
             indent_level = 0
 
     # Ensure trailing newline
@@ -229,7 +208,7 @@ def format_directory(
     results = []
     for root, _, files in os.walk(source_dir):
         for fname in sorted(files):
-            if not fname.endswith(extensions):
+            if not fname.casefold().endswith(extensions):
                 continue
             filepath = os.path.join(root, fname)
             result = format_file(filepath, dry_run=dry_run, indent_size=indent_size)

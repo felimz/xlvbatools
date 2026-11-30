@@ -1,6 +1,7 @@
 """Command implementations for the xlvba CLI."""
 
 import json
+import math
 import os
 import sys
 
@@ -38,7 +39,6 @@ def _project(cfg, *, workbook=None, source=None):
         cfg,
         workbook=resolved_workbook,
         vba_source=resolved_source,
-        config_dir=None,
     )
     return Project(ProjectSettings._from_config(configured))
 
@@ -663,9 +663,9 @@ def _cmd_modify(args):
     value = args.value
     if value is not None:
         try:
-            value = float(value)
-            if value == int(value):
-                value = int(value)
+            numeric = float(value)
+            if math.isfinite(numeric):
+                value = int(numeric) if numeric.is_integer() else numeric
         except ValueError:
             pass
 
@@ -730,7 +730,12 @@ def _cmd_search(args):
         )
         _fail_result(args, result, "Search source not found", exit_code=2)
     from xlvbatools.vba.search import search_vba
-    matches = search_vba(src, args.pattern, regex=args.regex, context_lines=ctx)
+    import re
+    try:
+        matches = search_vba(src, args.pattern, regex=args.regex, context_lines=ctx)
+    except re.error as error:
+        result = _local_result("search", success=False, error=error, code="invalid_pattern")
+        _fail_result(args, result, "Invalid search pattern", exit_code=2)
 
     result = _local_result(
         "search",

@@ -99,3 +99,16 @@ class TestCallGraph:
         proc_a = graph.procedures["modTest.A"]
         assert len(proc_a.calls) == 0
         assert len(graph.edges) == 0
+
+
+@pytest.mark.unit
+def test_calls_with_arguments_resolve_local_and_qualified_duplicates(tmp_path):
+    from xlvbatools.vba.dependency import build_call_graph
+
+    (tmp_path / "First.bas").write_text(
+        "Public Sub Run()\nHelper 42\nCall Other.Helper(7)\nEnd Sub\n"
+        "Private Sub Helper(ByVal x As Long)\nEnd Sub\n"
+    )
+    (tmp_path / "Other.BAS").write_text("Public Sub Helper(ByVal x As Long)\nEnd Sub\n")
+    graph = build_call_graph(str(tmp_path))
+    assert graph.procedures["First.Run"].calls == {"First.Helper", "Other.Helper"}

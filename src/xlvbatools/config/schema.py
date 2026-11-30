@@ -91,10 +91,18 @@ class XlvbaConfig:
     def validate(self) -> list[str]:
         """Validate configuration, returning list of error messages."""
         errors = []
-        if not self.workbook.endswith((".xlsm", ".xlsb", ".xls")):
+        for field_name in ("workbook", "vba_source", "snapshots_dir", "log_dir", "log_name"):
+            path = getattr(self, field_name)
+            if not isinstance(path, str) or not path.strip():
+                errors.append(f"{field_name} must be a non-empty string")
+        for field_name in ("disabled_rules", "protected_sheets"):
+            items = getattr(self.lint, field_name)
+            if not isinstance(items, list) or any(not isinstance(item, str) for item in items):
+                errors.append(f"lint.{field_name} must be an array of strings")
+        if isinstance(self.workbook, str) and not self.workbook.casefold().endswith((".xlsm", ".xlsb", ".xls")):
             errors.append(f"Workbook must be .xlsm/.xlsb/.xls, got: {self.workbook}")
-        if self.snapshots.rolling_limit < 1:
+        if type(self.snapshots.rolling_limit) is not int or self.snapshots.rolling_limit < 1:
             errors.append(f"Rolling limit must be >= 1, got: {self.snapshots.rolling_limit}")
-        if self.backups.limit < 0:
+        if type(self.backups.limit) is not int or self.backups.limit < 0:
             errors.append(f"Backup limit must be >= 0, got: {self.backups.limit}")
         return errors

@@ -23,11 +23,9 @@ class TestVBASearch:
             ("debug.print", {"case_sensitive": True}, 0),
             (r"Dim\s+\w+\s+As\s+Double", {"regex": True}, 1),
             ("NONEXISTENT_PATTERN_XYZ", {}, 0),
-            ("[invalid", {"regex": True}, 0),
         ],
         ids=(
             "case-insensitive", "case-sensitive", "regex", "no-match",
-            "invalid-regex",
         ),
     )
     def test_search_modes(

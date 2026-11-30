@@ -126,7 +126,7 @@ class TestUnbalancedBlocks:
         ]
         issues = check_unbalanced_blocks("test.bas", lines)
         assert len(issues) == 1
-        assert "lacks a corresponding 'End Sub' or 'End Function'" in issues[0].message
+        assert "lacks a corresponding 'End Sub'" in issues[0].message
 
     def test_extra_end_sub_fails(self):
         lines = [
@@ -295,9 +295,8 @@ class TestLinterStyleGuideRules:
         # Test Optional parameters
         lines = ["Public Sub Run(Optional cnt As Long, ParamArray args() As Variant)\n"]
         issues = check_explicit_param_passing("test.bas", lines)
-        assert len(issues) == 2
+        assert len(issues) == 1
         assert "Argument 'cnt' does not specify" in issues[0].message
-        assert "Argument 'args()' does not specify" in issues[1].message
 
         lines = ["Public Sub Run(ByRef x As Long, ByVal y As Double)\n"]
         issues = check_explicit_param_passing("test.bas", lines)
@@ -1086,3 +1085,81 @@ class TestClassMembers:
         issues = check_class_members("test.bas", lines, class_registry=class_registry)
         assert len(issues) == 1
         assert issues[0].rule_id == "SM002"
+
+
+@pytest.mark.unit
+def test_statement_boundaries_preserve_locations_and_ignore_noncode():
+    lines = [
+        "Option Explicit",
+        "' a comment ending in _",
+        "Public Static Function GetCount(ByVal x As Long) As Long",
+        '    Debug.Print "MsgBox: Selection ""ActiveSheet"""',
+        "    GetCount = x ' : invented = 2",
+        "    Set missing = Nothing: Set MISSING = Nothing",
+        "    For Each element In CollectionValue",
+        "    Next element",
+        "End Sub",
+    ]
+    findings = run_all_rules("example.bas", lines)
+    selected = [(i.rule_id, i.line_num, i.procedure) for i in findings
+                if i.rule_id in {"SB001", "UV001", "PF001", "CL002", "PF003"}]
+    assert sorted(selected) == [("SB001", 9, "GetCount"), ("UV001", 6, "GetCount"),
+                                ("UV001", 7, "GetCount")]
+
+
+@pytest.mark.unit
+def test_continued_declaration_and_typed_suffix():
+    lines = ["Option Explicit", "Sub Run()", "Dim count _", "As Long", "Dim label$",
+             "count = 2", 'label = "ok"', "End Sub"]
+    assert not [i for i in run_all_rules("m.bas", lines) if i.rule_id in {"UV001", "PF002"}]
+
+
+@pytest.mark.unit
+def test_ui_guards_follow_procedure_and_if_branches():
+    lines = ["Sub A()", "If application.usercontrol Then", 'MsgBox "yes"', "Else",
+             'MsgBox "no"', "End If", "End Sub", "Sub B()", "' Application.UserControl",
+             "Debug.Print activecell.Value", "Application.FileDialog(1).Show", "End Sub"]
+    issues = run_all_rules("m.bas", lines)
+    assert sorted((i.rule_id, i.line_num) for i in issues if i.rule_id in {"PF001","FD001","PF003"}) == [
+        ("FD001", 11), ("PF001", 5), ("PF003", 10)]
+
+
+@pytest.mark.unit
+def test_class_member_scope_shadowing_and_independent_error_handlers():
+    code = ["Private obj As First", "Public Sub A()", "On Error Resume Next",
+            "obj.Invalid", "End Sub", "Public Sub B(ByVal obj As Second)",
+            "obj.Valid", 'Debug.Print "obj.Invalid"', "obj.Missing", "End Sub"]
+    registry = {"first": {"other"}, "second": {"valid"}}
+    assert [(i.rule_id, i.line_num) for i in check_class_members("m.bas", code, registry)] == [
+        ("SM002", 4), ("SM001", 9)]
+
+
+@pytest.mark.unit
+def test_error_check_does_not_match_strings_indentation_or_other_procedures():
+    code = ["Sub A()", "    On Error Resume Next", '    Debug.Print "error"',
+            "End Sub", "Sub B()", "Debug.Print Err.Number", "End Sub"]
+    assert [i.line_num for i in run_all_rules("m.bas", code) if i.rule_id == "SF001"] == [2]
+
+
+@pytest.mark.unit
+def test_single_line_procedure_and_named_arguments():
+    from xlvbatools.analysis.rules import _split_colon_statements
+
+    assert check_unbalanced_blocks("m.bas", ["Sub A(): Foo x:=#12:30:00#: End Sub"]) == []
+    assert _split_colon_statements("Foo x:=#12:30:00#: y = [a:b] ' : fake") == [
+        "Foo x:=#12:30:00#", " y = [a:b]"]
+
+
+@pytest.mark.unit
+def test_conditional_declarations_only_conflict_on_compatible_branches():
+    code = ["Sub A()", "#If Win64 Then", "Dim handle As LongPtr", "#Else",
+            "Dim handle As Long", "Dim HANDLE As Long", "#End If", "Dim Handle As Long", "End Sub"]
+    assert [i.line_num for i in check_duplicate_declarations("m.bas", code)] == [6, 8]
+
+
+@pytest.mark.unit
+def test_modal_call_in_condition_or_after_optional_loop_guard_is_visible():
+    code = ["Sub A(): MsgBox 1: End Sub", "Sub B()", "For n = 1 To 0",
+            "If Not Application.UserControl Then Exit Sub", "Next",
+            "If MsgBox(2) Then", "End If", "End Sub"]
+    assert [issue.line_num for issue in check_msgbox("m.bas", code)] == [1, 6]

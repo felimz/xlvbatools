@@ -384,14 +384,15 @@ def test_executor_does_not_retry_protocol_failure(monkeypatch):
 
 
 @pytest.mark.unit
-def test_executor_transient_retry_is_limited_to_opted_in_modification(monkeypatch):
+@pytest.mark.parametrize(("phase", "attempts"), [("modify", 2), ("workbook_save", 1), ("cleanup", 1)])
+def test_executor_transient_retry_is_limited_to_unsaved_modifications(monkeypatch, phase, attempts):
     from xlvbatools import IsolatedExecutor, Operation, OperationRequest
     from xlvbatools.core import worker
 
     failure = _worker_response(
         operation="modify",
         success=False,
-        phase="modify",
+        phase=phase,
         primary_error="0x800706ba RPC server is unavailable",
         cleanup={"pid": 201, "still_running": False},
         worker_exit={
@@ -412,10 +413,10 @@ def test_executor_transient_retry_is_limited_to_opted_in_modification(monkeypatc
         Operation.MODIFY, {}, retry_transient=True,
     ))
 
-    assert result.success is True
-    assert result.attempt_count == 2
+    assert result.success is (attempts == 2)
+    assert result.attempt_count == attempts
     assert result.diagnostics.attempts[0].retry_reason == (
-        "transient_modify_com_failure"
+        "transient_modify_com_failure" if attempts == 2 else None
     )
 
 
@@ -505,3 +506,10 @@ def test_executor_does_not_misclassify_unproven_transport_errors(monkeypatch):
     assert result.error.code == "worker_transport_failed"
     assert result.attempt_count == 1
     assert len(calls) == 1
+
+
+@pytest.mark.unit
+def test_request_rejects_nonfinite_nested_values():
+    from xlvbatools import Operation, OperationRequest
+    with pytest.raises(ValueError, match="finite"):
+        OperationRequest(Operation.MODIFY, {"value": [[float("nan")]]})

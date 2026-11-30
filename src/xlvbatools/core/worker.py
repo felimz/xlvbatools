@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import math
 import subprocess
 import sys
 import tempfile
@@ -123,8 +124,8 @@ def execute_worker_request(
     timeout: float = 60.0,
 ) -> dict[str, Any]:
     """Execute exactly one attempt in a killable, spawn-clean interpreter."""
-    if timeout <= 0:
-        raise ValueError("timeout must be greater than zero")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be greater than zero and finite")
     if not operation or not isinstance(operation, str):
         raise ValueError("operation must be a non-empty string")
     return _execute_worker_request_once(operation, arguments, timeout=timeout)
@@ -190,6 +191,15 @@ def _execute_worker_request_once(
                     progress.update(latest)
                 excel_pid = progress.get("excel_pid")
                 cleanup = _terminate_owned_processes(process, excel_pid)
+                # Startup may finish while the parent is waiting for worker exit.
+                if excel_pid is None:
+                    final_progress = _read_json(progress_path)
+                    if final_progress and final_progress.get("excel_pid"):
+                        progress.update(final_progress)
+                        excel_pid = progress["excel_pid"]
+                        late_cleanup = _terminate_owned_processes(process, excel_pid)
+                        late_cleanup["worker_terminated"] = cleanup["worker_terminated"]
+                        cleanup = late_cleanup
                 worker_exit = _worker_exit_report(
                     process,
                     force_terminated=bool(cleanup.get("worker_terminated")),
@@ -221,6 +231,11 @@ def _execute_worker_request_once(
 
         result = _read_json(result_path)
         if result is None:
+            # A worker can publish ownership and exit between polling intervals.
+            # Read its final durable phase before deciding whether replay is safe.
+            latest = _read_json(progress_path)
+            if latest:
+                progress.update(latest)
             output = ""
             try:
                 with open(log_path, encoding="utf-8", errors="replace") as handle:
@@ -231,6 +246,8 @@ def _execute_worker_request_once(
                 process, progress.get("excel_pid"), grace_period=0.5,
             )
             phase = progress.get("phase", "worker_exit")
+            if latest is None and os.path.exists(progress_path):
+                phase = "worker_exit"  # Last ownership transition could not be read.
             primary_error = (
                 f"Worker exited without a result (exit code {process.returncode})"
             )

@@ -59,6 +59,9 @@ def test_file_protocol_runs_offline_dry_run_in_separate_interpreter(tmp_path):
         encoding="utf-8",
     )
 
+    (source / "modules").mkdir()
+    (source / "modules/modExample.bas").write_text("Option Explicit\n", encoding="utf-8")
+
     result = execute_worker_request(
         "inject",
         {
@@ -204,3 +207,90 @@ def test_worker_mode_injection_raises_before_partial_save(tmp_path, monkeypatch)
             _session=SimpleNamespace(vb_project=object()),
             _raise_on_error=True,
         )
+
+
+@pytest.mark.unit
+def test_abrupt_worker_exit_reads_final_ownership_before_deciding_to_retry(monkeypatch):
+    from pathlib import Path
+    from xlvbatools.core import worker
+
+    def exited_process(argv, **kwargs):
+        Path(argv[-1]).write_text(json.dumps({"phase": "workbook_open", "excel_pid": 7654}))
+        return SimpleNamespace(pid=9876, returncode=1, poll=lambda: 1, wait=lambda **_: 1)
+
+    monkeypatch.setattr(worker.subprocess, "Popen", exited_process)
+    monkeypatch.setattr(worker, "is_process_running", lambda pid: False)
+    result = worker.execute_worker_request("run_macro", {})
+    assert result["phase"] == "workbook_open"
+    assert result["cleanup"]["pid"] == 7654
+    assert "worker_start_failed" not in str(result)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("timeout", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_timeout_rejected_before_dispatch(timeout):
+    from xlvbatools import Operation, OperationRequest
+    from xlvbatools.core.worker import execute_worker_request
+
+    with pytest.raises(ValueError, match="finite"):
+        OperationRequest(Operation.INSPECT, timeout=timeout)
+    with pytest.raises(ValueError, match="finite"):
+        execute_worker_request("inspect", {}, timeout=timeout)
+
+
+@pytest.mark.unit
+def test_worker_serializes_excel_dates_and_currency(tmp_path):
+    from datetime import datetime
+    from decimal import Decimal
+    from xlvbatools.core.worker_entry import _atomic_json
+
+    target = tmp_path / "result.json"
+    _atomic_json(str(target), {"cells": [datetime(2026, 1, 2, 12, 30), Decimal("12.3456")]})
+    assert json.loads(target.read_text())["cells"] == ["2026-01-02 12:30:00", "12.3456"]
+
+
+@pytest.mark.unit
+def test_macro_values_release_unsupported_objects_and_preserve_nested_arrays():
+    from datetime import date
+    from decimal import Decimal
+    from xlvbatools.core.session import _macro_value
+
+    assert _macro_value(((1, "x"), (date(2026, 1, 2), Decimal("2.50")))) == [
+        [1, "x"], ["2026-01-02", "2.50"],
+    ]
+    with pytest.raises(TypeError, match="object"):
+        _macro_value(object())
+
+
+@pytest.mark.unit
+def test_timeout_observes_pid_published_during_worker_shutdown(monkeypatch):
+    from pathlib import Path
+    from xlvbatools.core import worker
+
+    owned = []
+
+    class Process:
+        pid = 4321
+        returncode = None
+
+        def __init__(self, argv, **kwargs):
+            self.progress = Path(argv[-1])
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    def terminate(process, pid):
+        owned.append(pid)
+        process.progress.write_text(json.dumps({"phase": "workbook_open", "excel_pid": 7654}))
+        process.returncode = 1
+        return {"pid": pid, "worker_terminated": pid is None, "still_running": False}
+
+    monkeypatch.setattr(worker.subprocess, "Popen", Process)
+    monkeypatch.setattr(worker, "_terminate_owned_processes", terminate)
+    result = worker.execute_worker_request("inspect", {}, timeout=1e-9)
+    assert owned == [None, 7654]
+    assert result["timed_out"] and result["cleanup"]["worker_terminated"]
+    assert result["cleanup"]["pid"] == result["excel_pid"] == 7654

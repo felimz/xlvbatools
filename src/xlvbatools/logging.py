@@ -17,7 +17,11 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 import sys
+from threading import Lock
 
+
+_setup_lock = Lock()
+_owned_handlers: list[logging.Handler] = []
 
 # Formats
 CONSOLE_FORMAT = "%(levelname)s: %(message)s"
@@ -63,16 +67,10 @@ def setup_logging(
 
     log_filepath = os.path.abspath(os.path.join(log_dir, f"{log_name}.log")).replace("\\", "/")
 
-    # Get root logger
-    root_logger = logging.getLogger()
-    root_logger.handlers.clear()
-    root_logger.setLevel(logging.DEBUG)
-
     # Console handler (stderr)
     console_handler = logging.StreamHandler(sys.stderr)
     console_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
     console_handler.setFormatter(PathNormalizingFormatter(CONSOLE_FORMAT))
-    root_logger.addHandler(console_handler)
 
     # Rotating File handler (always DEBUG, max 1MB, 3 backups)
     file_handler = RotatingFileHandler(
@@ -82,10 +80,18 @@ def setup_logging(
     file_handler.setFormatter(
         PathNormalizingFormatter(FILE_FORMAT, datefmt=FILE_DATE_FORMAT)
     )
-    root_logger.addHandler(file_handler)
+    package_logger = logging.getLogger("xlvbatools")
+    with _setup_lock:
+        for handler in _owned_handlers:
+            package_logger.removeHandler(handler)
+            handler.close()
+        _owned_handlers[:] = [console_handler, file_handler]
+        for handler in _owned_handlers:
+            package_logger.addHandler(handler)
+        package_logger.setLevel(logging.DEBUG)
 
     # Log the session start
-    logger = logging.getLogger(tool_name)
+    logger = package_logger.getChild(tool_name)
     logger.debug(f"Session started: {tool_name}")
     logger.debug(f"Log file: {log_filepath}")
     logger.debug(f"Python: {sys.version}")

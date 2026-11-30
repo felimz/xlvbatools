@@ -96,6 +96,13 @@ class VBAProjectIndex:
         # copy so they cannot mutate the shared project index.
         return {name: set(members) for name, members in self._class_members.items()}
 
+    def class_registry_for(self, rel_path: str) -> dict[str, set[str]]:
+        registry = self.class_registry
+        for symbol in self._symbols_by_module.get(_path_key(rel_path), ()):
+            if symbol.module_kind == CLASS_MODULE:
+                registry[symbol.module_name.casefold()].add(symbol.key)
+        return registry
+
     def visible_names_for(self, rel_path: str) -> frozenset[str]:
         """Return names resolvable without qualification in ``rel_path``."""
         module_key = _path_key(rel_path)
@@ -151,7 +158,9 @@ def build_project_index(modules: Iterable[VBAModuleSource]) -> VBAProjectIndex:
 
     public_by_name: dict[str, list[VBASymbol]] = {}
     symbols_by_module: dict[str, list[VBASymbol]] = {}
-    class_members: dict[str, set[str]] = {}
+    class_members: dict[str, set[str]] = {
+        module.name.casefold(): set() for module in normalized_modules if module.module_kind == CLASS_MODULE
+    }
     for symbol in symbols:
         symbols_by_module.setdefault(_path_key(symbol.module_path), []).append(symbol)
         if symbol.project_visible:
@@ -203,14 +212,13 @@ def lint_project_modules(
             issues.append(
                 VBAIssue(
                     rule_id="DP001",
-                    severity="ERROR",
+                    severity="WARNING",
                     module=duplicate.module_path,
                     line_num=duplicate.line_num,
                     message=(
                         f"Duplicate public procedure '{duplicate.name}' found in both "
                         f"'{duplicate.module_path}' and '{previous.module_path}' "
-                        f"(L{previous.line_num}). VBA raises a compile error "
-                        "(Ambiguous name detected) for duplicate public names."
+                        f"(L{previous.line_num}). Qualify calls from other modules to avoid ambiguity."
                     ),
                 )
             )
@@ -224,7 +232,6 @@ def _module_symbols(module: VBAModuleSource) -> list[VBASymbol]:
     from xlvbatools.analysis.rules import (
         _PROC_END_RE,
         _PROC_START_RE,
-        _extract_proc_name,
         _get_logical_lines,
         _parse_vba_declarations,
         _split_colon_statements,
@@ -238,10 +245,11 @@ def _module_symbols(module: VBAModuleSource) -> list[VBASymbol]:
             if not statement or statement.startswith("'") or statement.casefold().startswith("rem "):
                 continue
 
-            if _PROC_START_RE.match(statement):
+            start = _PROC_START_RE.match(statement)
+            if start:
                 in_procedure = True
-                name = _extract_proc_name(statement)
-                proc_kind = _procedure_kind(statement)
+                name = start.group("name")
+                proc_kind = start.group("kind").split()[0].casefold()
                 visibility = _procedure_visibility(statement)
                 if name:
                     symbols.append(
@@ -326,19 +334,6 @@ def _procedure_visibility(statement: str) -> str:
     # VBA procedures default to Public; only standard-module public names are
     # subsequently admitted into the unqualified project namespace.
     return "public"
-
-
-def _procedure_kind(statement: str) -> str:
-    lowered = statement.casefold().lstrip()
-    for prefix in ("public ", "private ", "friend ", "static "):
-        if lowered.startswith(prefix):
-            lowered = lowered[len(prefix):]
-            break
-    if lowered.startswith("function "):
-        return "function"
-    if lowered.startswith("property "):
-        return "property"
-    return "sub"
 
 
 def _path_key(path: str) -> str:

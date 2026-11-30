@@ -99,6 +99,6 @@ phase are never startup-retried.
 
 Modification may use that same one remaining attempt for a recognized
 transient RPC disconnect after the first owned Excel process is confirmed
-stopped. Startup and transient policies cannot stack into more than two
+stopped. A failure during saving or cleanup cannot trigger another edit. Startup and transient policies cannot stack into more than two
 attempts. Macro/VBA failures, protocol failures, timeouts, dialogs, and
 post-ownership failures are never replayed automatically.

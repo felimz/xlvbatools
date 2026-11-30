@@ -54,9 +54,9 @@ class ProjectSettings:
             raise ConfigurationError(
                 f"Workbook must be .xlsm, .xlsb, or .xls: {self.workbook}"
             )
-        if self.backup_limit < 0:
+        if type(self.backup_limit) is not int or self.backup_limit < 0:
             raise ConfigurationError("backup_limit must be non-negative")
-        if self.snapshot_limit < 1:
+        if type(self.snapshot_limit) is not int or self.snapshot_limit < 1:
             raise ConfigurationError("snapshot_limit must be at least one")
 
     @classmethod
@@ -181,8 +181,10 @@ class Project:
         include_headers: bool = True,
         timeout: float = 60.0,
     ) -> OperationResult[InspectionOutput]:
-        requested_sheets = tuple(str(sheet) for sheet in sheets)
-        if not requested_sheets:
+        requested_sheets = (sheets,) if isinstance(sheets, str) else tuple(sheets)
+        if not requested_sheets or any(
+            not isinstance(sheet, str) or not sheet.strip() for sheet in requested_sheets
+        ):
             raise ValueError("at least one sheet is required")
         if include_rich_text and not include_data:
             raise ValueError("include_rich_text requires include_data=True")
@@ -357,8 +359,8 @@ class Project:
         )
         from xlvbatools.analysis.preflight import lint_files
 
-        severity_values = tuple(severities or ())
-        rule_values = tuple(rules or ())
+        severity_values = (severities,) if isinstance(severities, str) else tuple(severities or ())
+        rule_values = (rules,) if isinstance(rules, str) else tuple(rules or ())
         select_lint_issues(
             (), severities=severity_values, rules=rule_values,
             baseline=baseline, new_only=new_only,
@@ -431,8 +433,8 @@ class Project:
             write_lint_baseline,
         )
 
-        severity_values = tuple(severities or ())
-        rule_values = tuple(rules or ())
+        severity_values = (severities,) if isinstance(severities, str) else tuple(severities or ())
+        rule_values = (rules,) if isinstance(rules, str) else tuple(rules or ())
         # Validate user-controlled selection before starting Excel.
         select_lint_issues(
             (), severities=severity_values, rules=rule_values,
@@ -571,6 +573,7 @@ class Project:
                 "backup": backup,
                 "dry_run": dry_run,
                 "backup_limit": self.settings.backup_limit,
+                "snapshots_dir": str(self.settings.snapshots),
             },
             timeout=timeout,
         )
@@ -642,6 +645,14 @@ class Project:
         delete_name: bool = False,
         timeout: float = 120.0,
     ) -> OperationResult[ModificationOutput]:
+        if not (cell or name):
+            raise ValueError("modify requires a cell or named range")
+        if (delete_name or refers_to is not None) and not name:
+            raise ValueError("named-range creation or deletion requires a name")
+        if not (name and (refers_to or delete_name)) and formula is None and value is None:
+            raise ValueError("provide a value or formula to write")
+        if formula is not None and value is not None:
+            raise ValueError("choose one of formula and value")
         result = self.execute(
             Operation.MODIFY,
             {

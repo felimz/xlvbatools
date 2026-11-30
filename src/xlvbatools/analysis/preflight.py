@@ -9,9 +9,9 @@ This is an internal backend. Public callers use ``Project.lint_source`` or
 
 import logging
 import os
-import re
 from typing import List
 
+from xlvbatools.vba.constants import designer_preamble_length
 from xlvbatools.analysis.issue import VBAIssue
 from xlvbatools.analysis.project_context import (
     VBAModuleSource,
@@ -83,52 +83,35 @@ def lint_files(
                 )
             )
 
+    modules.sort(key=lambda module: module.rel_path.casefold())
     all_issues, _ = lint_project_modules(modules, disabled_rules)
 
-    disabled = set(disabled_rules or [])
-    if "DC003" not in disabled and not is_single_file:
-        from xlvbatools.vba.dependency import build_call_graph
-        from xlvbatools.analysis.rules import _is_entry_point
-        try:
-            cg = build_call_graph(src_dir)
-            called_qnames = {edge[1].lower() for edge in cg.edges}
-            module_dirs = {}
-            for root, _, files in os.walk(src_dir):
-                for fname in files:
-                    if fname.endswith(extensions):
-                        mod_name = os.path.splitext(fname)[0]
-                        module_dirs[mod_name] = os.path.basename(root)
-            for qname, proc in cg.procedures.items():
-                if qname.lower() in called_qnames:
-                    continue
-                # Skip known entry-point patterns (event handlers, button clicks, etc.)
-                if _is_entry_point(proc.name):
-                    continue
-                parent_dir = module_dirs.get(proc.module, "")
-                is_internal = (
-                    proc.access.lower() == "private" or 
-                    parent_dir in ("classes", "sheets")
-                )
-                if is_internal:
-                    rel_file_path = ""
-                    for root_dir, _, sub_files in os.walk(src_dir):
-                        for sub_f in sub_files:
-                            if os.path.splitext(sub_f)[0] == proc.module:
-                                rel_file_path = os.path.relpath(os.path.join(root_dir, sub_f), src_dir)
-                                break
-                    all_issues.append(VBAIssue(
-                        rule_id="DC003",
-                        severity="WARNING",
-                        module=rel_file_path or proc.module,
-                        line_num=proc.line_num,
-                        message=f"Dead procedure '{proc.name}' in module '{proc.module}'. This procedure has zero incoming calls and is not a known event handler. ACTION: Delete or implement calls to this procedure to clean up dead code.",
-                        procedure=proc.name
-                    ))
-        except Exception as e:
-            logger.warning(f"Failed to run DC003 dead code analysis: {e}")
+    if not is_single_file and "DC003" not in (disabled_rules or ()):
+        all_issues.extend(_unused_procedures(modules))
 
     all_issues.sort(key=lambda i: (i.module, i.line_num))
     return all_issues
+
+
+def _unused_procedures(modules: list[VBAModuleSource]) -> list[VBAIssue]:
+    from xlvbatools.vba.dependency import _module_call_graph
+    from xlvbatools.analysis.rules import _is_entry_point
+
+    graph = _module_call_graph(modules)
+    called = {target for _, target in graph.edges}
+    by_name = {module.name: module for module in modules}
+    issues = []
+    for qname, proc in graph.procedures.items():
+        module = by_name[proc.module]
+        if qname in called or _is_entry_point(proc.name):
+            continue
+        if proc.access.casefold() == "private":
+            issues.append(VBAIssue(
+                rule_id="DC003", severity="WARNING", module=module.rel_path,
+                line_num=proc.line_num, procedure=proc.name,
+                message=f"No static calls found to private procedure '{proc.name}' in module '{proc.module}'. Check event bindings and dynamic callers before removal.",
+            ))
+    return issues
 
 
 def lint_workbook(
@@ -164,6 +147,7 @@ def lint_workbook(
     all_issues = []
 
     from contextlib import nullcontext
+    compile_test = compile_test and "CT001" not in (disabled_rules or ())
     session_context = (
         nullcontext(_session) if _session is not None
         else ExcelSession(
@@ -177,7 +161,6 @@ def lint_workbook(
     with session_context as session:
         # Acquire every component first.  Name resolution is project-scoped, so
         # rules must not run while the COM collection is still being streamed.
-        component_codes = {}
         modules = []
         for comp in session.vb_project.VBComponents:
             name = comp.Name
@@ -188,7 +171,6 @@ def lint_workbook(
                 continue
 
             code = cm.Lines(1, cm.CountOfLines)
-            component_codes[name] = (code, type_info)
             lines = code.split("\r\n") if "\r\n" in code else code.split("\n")
             rel_path = f"{type_info['dir']}/{name}{type_info['ext']}"
             modules.append(
@@ -204,6 +186,7 @@ def lint_workbook(
         if "cm" in locals():
             del cm
 
+        modules.sort(key=lambda module: module.rel_path.casefold())
         project_issues, _ = lint_project_modules(modules, disabled_rules)
         all_issues.extend(project_issues)
 
@@ -220,57 +203,8 @@ def lint_workbook(
                         message=f"Compile error: {err.get('message', err.get('text', str(err)))}",
                     ))
 
-        # Optional dead code analysis (DC003)
-        disabled = set(disabled_rules or [])
-        if "DC003" not in disabled:
-            import tempfile
-            import shutil
-            from xlvbatools.vba.dependency import build_call_graph
-            from xlvbatools.analysis.rules import _is_entry_point
-            temp_dir = tempfile.mkdtemp()
-            try:
-                # Write component codes directly to temp directory without calling extract_all
-                for name, (code, type_info) in component_codes.items():
-                    subdir = os.path.join(temp_dir, type_info["dir"])
-                    os.makedirs(subdir, exist_ok=True)
-                    filepath = os.path.join(subdir, f"{name}{type_info['ext']}")
-                    with open(filepath, "w", encoding="utf-8") as f:
-                        f.write(code)
-
-                cg = build_call_graph(temp_dir)
-                called_qnames = {edge[1].lower() for edge in cg.edges}
-                module_dirs = {}
-                for root, _, files in os.walk(temp_dir):
-                    for fname in files:
-                        if fname.endswith((".bas", ".cls")):
-                            mod_name = os.path.splitext(fname)[0]
-                            module_dirs[mod_name] = os.path.basename(root)
-                for qname, proc in cg.procedures.items():
-                    if qname.lower() in called_qnames:
-                        continue
-                    # Skip known entry-point patterns (event handlers, button clicks, etc.)
-                    if _is_entry_point(proc.name):
-                        continue
-                    parent_dir = module_dirs.get(proc.module, "")
-                    is_internal = (
-                        proc.access.lower() == "private" or 
-                        parent_dir in ("classes", "sheets")
-                    )
-                    if is_internal:
-                        ext = ".bas" if parent_dir == "modules" else ".cls"
-                        rel_file_path = f"{parent_dir}/{proc.module}{ext}" if parent_dir else f"{proc.module}{ext}"
-                        all_issues.append(VBAIssue(
-                            rule_id="DC003",
-                            severity="WARNING",
-                            module=rel_file_path,
-                            line_num=proc.line_num,
-                            message=f"Dead procedure '{proc.name}' in module '{proc.module}'. This procedure has zero incoming calls and is not a known event handler. ACTION: Delete or implement calls to this procedure to clean up dead code.",
-                            procedure=proc.name
-                        ))
-            except Exception as e:
-                logger.warning(f"Failed to run DC003 dead code analysis on workbook: {e}")
-            finally:
-                shutil.rmtree(temp_dir, ignore_errors=True)
+        if "DC003" not in (disabled_rules or ()):
+            all_issues.extend(_unused_procedures(modules))
 
     all_issues.sort(key=lambda i: (i.module, i.line_num))
     return all_issues
@@ -308,43 +242,5 @@ def _code_lines_for_lint(filepath: str, lines: list[str]) -> list[str]:
     if extension not in (".cls", ".frm"):
         return lines
 
-    first_content = next(
-        (index for index, line in enumerate(lines) if line.strip()), None
-    )
-    if first_content is None or not re.match(
-        r"^VERSION\s+\d", lines[first_content].strip(), re.IGNORECASE
-    ):
-        return lines
-
-    cleaned = list(lines)
-    in_preamble = True
-    designer_depth = 0
-    for index in range(first_content, len(lines)):
-        if not in_preamble:
-            break
-        stripped = lines[index].strip()
-        lowered = stripped.lower()
-
-        is_designer_start = bool(re.match(r"^begin(?:property)?\b", stripped, re.IGNORECASE))
-        is_designer_end = bool(re.match(r"^end(?:property)?\b", stripped, re.IGNORECASE))
-        if designer_depth:
-            if is_designer_start:
-                designer_depth += 1
-            elif is_designer_end:
-                designer_depth -= 1
-        elif is_designer_start:
-            designer_depth = 1
-        elif (
-            index == first_content
-            or not stripped
-            or lowered.startswith("object =")
-            or lowered.startswith("attribute vb_")
-        ):
-            pass
-        else:
-            in_preamble = False
-            break
-
-        cleaned[index] = "\n" if lines[index].endswith(("\n", "\r")) else ""
-
-    return cleaned
+    count = designer_preamble_length(lines)
+    return ["'"] * count + lines[count:]

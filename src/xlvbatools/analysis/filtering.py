@@ -77,10 +77,13 @@ def select_lint_issues(
     known_count = 0
     new_count = 0
     for issue in raw:
-        fingerprint = lint_issue_fingerprint(issue)
-        is_known = remaining_known[fingerprint] > 0
+        is_known = False
+        if remaining_known:
+            fingerprint = lint_issue_fingerprint(issue)
+            if remaining_known[fingerprint] > 0:
+                remaining_known[fingerprint] -= 1
+                is_known = True
         if is_known:
-            remaining_known[fingerprint] -= 1
             known_count += 1
         else:
             new_count += 1

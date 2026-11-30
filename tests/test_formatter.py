@@ -114,3 +114,17 @@ class TestFormatFile:
         results = format_directory(str(temp_vba_source), dry_run=True)
         assert len(results) >= 1
         assert all("file" in r for r in results)
+
+
+@pytest.mark.unit
+def test_class_preamble_and_consecutive_nested_procedures():
+    header = 'VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1\nEND\nAttribute VB_Name = "C"\n'
+    source = "Sub First()\nIf x Then\nEnd If\nEnd Sub\nSub Second()\nEnd\nEnd Sub\n"
+    expected = "Sub First()\n    If x Then\n    End If\nEnd Sub\nSub Second()\n    End\nEnd Sub\n"
+    assert format_vba(header + source) == header + expected
+
+
+@pytest.mark.unit
+def test_if_with_comment_still_indents_its_body():
+    source = 'Sub Run()\nIf lorem = "can\'t" Then  \' details\nx = 1\nEnd If\nEnd Sub\n'
+    assert "\n        x = 1\n    End If\n" in format_vba(source)

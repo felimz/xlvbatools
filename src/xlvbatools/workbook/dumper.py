@@ -119,12 +119,10 @@ def dump_named_ranges(wb) -> dict:
             try:
                 refers_to = name.RefersTo
 
-                # Determine scope (Workbook vs. specific sheet)
-                scope = "Workbook"
-                if refers_to and "!" in refers_to:
-                    parts = refers_to.split("!")
-                    if len(parts) > 0:
-                        scope = parts[0].lstrip("=")
+                # A sheet-local name includes its owner in Name. Its formula
+                # can refer to an entirely different worksheet.
+                qualifier, separator, _ = name_str.rpartition("!")
+                scope = qualifier.strip("'").replace("''", "'") if separator else "Workbook"
 
                 val = None
                 try:
@@ -613,7 +611,7 @@ def export_screenshots(
 
                 # Build output filename (D7 — custom range in filename)
                 if custom_range:
-                    range_clean = custom_range.replace(":", "_").replace("$", "")
+                    range_clean = str(ur.Address).replace(":", "_").replace("$", "")
                     filename = f"{sheet_name.lower().replace(' ', '_')}_zoom_{range_clean}.png"
                 else:
                     filename = f"{sheet_name.lower().replace(' ', '_')}_screenshot.png"
@@ -1079,7 +1077,7 @@ def _inspect_workbook_in_process(
         result["error"] = {
             "code": getattr(error, "code", "inspection_failed"),
             "message": str(error),
-            "type": type(error).__name__,
+            "error_type": type(error).__name__,
             "details": dict(getattr(error, "details", {}) or {}),
         }
     finally:

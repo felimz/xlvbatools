@@ -31,6 +31,8 @@ Internal worker usage:
 
 import gc
 import ctypes
+from datetime import date
+from decimal import Decimal
 import os
 import time
 import logging
@@ -52,6 +54,17 @@ if TYPE_CHECKING:
     from xlvbatools.core.watchdog import DialogWatchdog
 
 logger = logging.getLogger(__name__)
+
+
+def _macro_value(value):
+    """Detach supported VBA return values while all COM proxies are still live."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (date, Decimal)):
+        return str(value)
+    if isinstance(value, (tuple, list)):
+        return [_macro_value(item) for item in value]
+    raise TypeError(type(value).__name__)
 
 
 class ExcelSession:
@@ -285,19 +298,18 @@ class ExcelSession:
                 self._uninitialize_com()
             raise RuntimeError("Could not determine the spawned Excel PID; refusing to start an unscoped watchdog") from e
 
-        if self.enable_watchdog:
-            from xlvbatools.core.watchdog import DialogWatchdog
-            self.watchdog = DialogWatchdog(
-                poll_interval=self.watchdog_poll_interval, timeout=600.0,
-                auto_dismiss=True, dismiss_strategy="ok", target_pid=self.excel_pid,
-                hide_vbe_main_window=not self.allow_vbe_visible,
-            )
-            self.watchdog.start()
-
-        if self.on_excel_started is not None:
-            self.on_excel_started(self.excel_pid)
-
         try:
+            if self.on_excel_started is not None:
+                self.on_excel_started(self.excel_pid)
+
+            if self.enable_watchdog:
+                from xlvbatools.core.watchdog import DialogWatchdog
+                self.watchdog = DialogWatchdog(
+                    poll_interval=self.watchdog_poll_interval, timeout=600.0,
+                    auto_dismiss=True, dismiss_strategy="ok", target_pid=self.excel_pid,
+                    hide_vbe_main_window=not self.allow_vbe_visible,
+                )
+                self.watchdog.start()
             self.excel.Visible = self.visible
             self.excel.DisplayAlerts = False
             self.excel.EnableEvents = self.allow_workbook_events
@@ -535,10 +547,16 @@ class ExcelSession:
         if self.watchdog:
             pre_sequence = max((event.sequence for event in self.watchdog.events), default=0)
 
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
-            self.excel.Run(macro_name)
-            elapsed = time.time() - t0
+            raw_value = self.excel.Run(macro_name)
+            try:
+                returned = {"return_value": _macro_value(raw_value)}
+            except TypeError as error:
+                returned = {"return_value_omitted": str(error)}
+            finally:
+                raw_value = None
+            elapsed = time.monotonic() - t0
 
             # Check if watchdog caught anything during the run
             new_events = []
@@ -547,6 +565,7 @@ class ExcelSession:
                 new_events = [event for event in all_events if event.sequence > pre_sequence]
 
             result = {
+                **returned,
                 "success": not any(
                     e.dialog_type in ("compile_error", "runtime_error", "vb_error")
                     for e in new_events
@@ -571,7 +590,7 @@ class ExcelSession:
             return result
 
         except Exception as e:
-            elapsed = time.time() - t0
+            elapsed = time.monotonic() - t0
             error_msg = str(e)
 
             # Enrich error message with watchdog data

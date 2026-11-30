@@ -93,3 +93,24 @@ def test_vba_normalization_supports_labels_and_colon_statements():
 def test_diff_rejects_unknown_comparison_mode():
     with pytest.raises(ValueError, match="comparison must be one of"):
         _compare("modMain", [], [], "modMain.bas", comparison="semantic-ish")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["text", "vba"])
+def test_diff_keeps_executable_end_statements_in_exported_classes(tmp_path, mode):
+    from types import SimpleNamespace
+    from xlvbatools.vba.differ import diff_component
+
+    body = "Sub Example()\r\nIf x Then\r\nEnd If\r\nEnd Sub"
+    comp = SimpleNamespace(Name="Example", Type=2,
+                           CodeModule=SimpleNamespace(CountOfLines=4, Lines=lambda *_: body))
+    session = SimpleNamespace(vb_project=SimpleNamespace(VBComponents=[comp]))
+    directory = tmp_path / "classes"
+    directory.mkdir()
+    path = directory / "Example.cls"
+    header = "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1\nEND\n"
+    path.write_text(header + body.replace("\r\n", "\n").replace("End If\n", ""), encoding="utf-8")
+    diff = diff_component("book.xlsm", str(tmp_path), "Example", comparison=mode, _session=session)
+    assert diff["status"] == "modified"
+    assert diff["lines_added"] == 1
+    assert "+End If" in diff["unified_diff"]

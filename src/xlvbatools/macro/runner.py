@@ -24,20 +24,21 @@ def _run_macro_once(
     on_phase: Optional[Callable[[str], None]] = None,
 ) -> dict:
     """Run one session in the current process; used only by the worker."""
-    session = None
     started = time.monotonic()
     phase = "session_start"
     if on_phase:
         on_phase(phase)
+    session = None
     try:
-        with ExcelSession(
+        session = ExcelSession(
             workbook_path,
             visible=visible,
             save_on_exit=save_on_exit,
             allow_workbook_events=True,
             allow_macro_execution=True,
             on_excel_started=on_excel_started,
-        ) as session:
+        )
+        with session:
             phase = "named_range_setup"
             if on_phase:
                 on_phase(phase)

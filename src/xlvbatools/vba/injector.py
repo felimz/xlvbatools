@@ -20,16 +20,20 @@ Usage:
 
 import logging
 import os
+import shutil
+from pathlib import Path, PureWindowsPath
+import re
 import tempfile
 from contextlib import nullcontext
 
 from xlvbatools.core.session import ExcelSession
+from xlvbatools.vba._io import VBE_ENCODING, read_vba_text
 from xlvbatools.vba.constants import (
-    TYPE_STD_MODULE as _TYPE_STD_MODULE,
-    TYPE_CLASS_MODULE as _TYPE_CLASS_MODULE,
+    VB_COMP_TYPES,
     TYPE_DOCUMENT as _TYPE_DOCUMENT,
+    TYPE_USERFORM,
 )
-from xlvbatools.vba.manifest import Manifest, get_type_info
+from xlvbatools.vba.manifest import Manifest
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +48,7 @@ def inject_all(
     dry_run: bool = False,
     backup_limit: int = _DEFAULT_BACKUP_LIMIT,
     *,
+    snapshots_dir: str | None = None,
     _session=None,
     _raise_on_error: bool = False,
 ) -> list[dict]:
@@ -71,6 +76,9 @@ def inject_all(
     wb_path = os.path.abspath(workbook_path)
     src_dir = os.path.abspath(source_dir)
 
+    if not os.path.isdir(src_dir):
+        raise FileNotFoundError(f"VBA source directory not found: {src_dir}")
+
     # Load manifest to know what to inject
     manifest_path = os.path.join(src_dir, "manifest.json")
     manifest = Manifest.load(manifest_path)
@@ -79,6 +87,11 @@ def inject_all(
         # Fall back to scanning the directory structure
         manifest = _scan_source_dir(src_dir)
 
+    for item in manifest.components:
+        path = Path(src_dir) / item.file
+        if not path.is_file():
+            raise FileNotFoundError(f"Source file for {item.name} not found: {path}")
+
     if dry_run:
         return [
             {"name": c.name, "file": c.file, "action": "would inject", "status": "dry-run"}
@@ -86,7 +99,7 @@ def inject_all(
         ]
 
     if backup:
-        _create_backup(wb_path, src_dir, backup_limit)
+        _create_backup(wb_path, src_dir, backup_limit, snapshots_dir)
 
     results = []
 
@@ -99,15 +112,6 @@ def inject_all(
 
         for comp_info in manifest.components:
             filepath = os.path.join(src_dir, comp_info.file)
-            if not os.path.exists(filepath):
-                results.append({
-                    "name": comp_info.name,
-                    "file": comp_info.file,
-                    "status": "skipped",
-                    "reason": "file not found",
-                })
-                continue
-
             try:
                 _inject_single(vb_project, comp_info.name, filepath, comp_info.type_code)
                 results.append({
@@ -142,6 +146,8 @@ def inject_component(
     component_name: str,
     backup: bool = True,
     *,
+    backup_limit: int = _DEFAULT_BACKUP_LIMIT,
+    snapshots_dir: str | None = None,
     _session=None,
     _raise_on_error: bool = False,
 ) -> bool:
@@ -156,11 +162,13 @@ def inject_component(
     # Find the component file
     filepath, type_code = _find_component_file(src_dir, component_name)
     if filepath is None:
+        if _raise_on_error:
+            raise FileNotFoundError(f"Component file not found for: {component_name}")
         logger.error(f"Component file not found for: {component_name}")
         return False
 
     if backup:
-        _create_backup(wb_path, src_dir)
+        _create_backup(wb_path, src_dir, backup_limit, snapshots_dir)
 
     try:
         session_context = (
@@ -190,39 +198,30 @@ def _inject_importable_module(vb_project, name: str, filepath: str, type_code: i
     """
     Inject a standard or class module by removing the old one and importing the file.
 
-    VBE Import requires a temp file in windows-1252 encoding because VBE
-    only reads ANSI files.
+    VBE Import reads source in the Windows ANSI code page.
     """
-    # Remove existing component if it exists
-    try:
-        existing = vb_project.VBComponents(name)
-        vb_project.VBComponents.Remove(existing)
-        logger.debug(f"Removed existing component: {name}")
-    except Exception:
-        pass  # Component doesn't exist yet, that's fine
+    content = read_vba_text(filepath)
+    with tempfile.TemporaryDirectory() as temp_dir:
+        # Use the original filename: UserForm resources are referenced by basename.
+        temp_path = Path(temp_dir) / Path(filepath).name
+        temp_path.write_text(content, encoding=VBE_ENCODING, newline="\r\n")
+        if type_code == TYPE_USERFORM:
+            for filename in re.findall(r'^\s*\w+\s*=\s*"([^"]+\.frx)"\s*:', content, re.I | re.M):
+                if Path(filename).name != filename:
+                    raise ValueError(f"Expected a sibling UserForm resource: {filename}")
+                resource = Path(filepath).with_name(filename)
+                if not resource.is_file():
+                    raise FileNotFoundError(f"Missing UserForm resource: {resource}")
+                shutil.copy2(resource, temp_path.with_name(filename))
 
-    # Create temp file in ANSI encoding for VBE Import
-    temp_dir = tempfile.mkdtemp()
-    ext = get_type_info(type_code)["ext"]
-    temp_path = os.path.join(temp_dir, f"{name}{ext}")
-
-    try:
-        # Read UTF-8 source, write as windows-1252 with CRLF
-        with open(filepath, "r", encoding="utf-8") as f:
-            content = f.read()
-        with open(temp_path, "w", encoding="windows-1252", newline="\r\n",
-                  errors="replace") as f:
-            f.write(content)
-
-        # Import via VBE
-        vb_project.VBComponents.Import(temp_path)
-        logger.debug(f"Imported: {name} from {filepath}")
-    finally:
-        try:
-            os.remove(temp_path)
-            os.rmdir(temp_dir)
-        except Exception:
-            pass
+        for existing in vb_project.VBComponents:
+            if existing.Name.casefold() == name.casefold():
+                vb_project.VBComponents.Remove(existing)
+                break
+        existing = None
+        imported = vb_project.VBComponents.Import(str(temp_path))
+        if imported.Name.casefold() != name.casefold():
+            raise ValueError(f"Expected to import {name}, but Excel created {imported.Name}")
 
 
 def _inject_document_module(vb_project, name: str, filepath: str):
@@ -233,7 +232,7 @@ def _inject_document_module(vb_project, name: str, filepath: str):
     # Find the existing document module
     comp = None
     for c in vb_project.VBComponents:
-        if c.Name == name:
+        if c.Name.casefold() == name.casefold():
             comp = c
             break
 
@@ -241,8 +240,7 @@ def _inject_document_module(vb_project, name: str, filepath: str):
         raise ValueError(f"Document module not found in workbook: {name}")
 
     # Read the new source
-    with open(filepath, "r", encoding="utf-8") as f:
-        new_code = f.read()
+    new_code = read_vba_text(filepath)
 
     # Normalize line endings to Windows CRLF (\r\n) for VBE Compatibility
     normalized_code = new_code.replace("\r\n", "\n").replace("\n", "\r\n")
@@ -260,6 +258,8 @@ def _inject_document_module(vb_project, name: str, filepath: str):
 
 def _find_component_file(source_dir: str, name: str) -> tuple:
     """Find a component file by name in the source directory."""
+    if PureWindowsPath(name).name != name or not name:
+        raise ValueError(f"Expected a component name: {name!r}")
     # Check manifest first
     manifest_path = os.path.join(source_dir, "manifest.json")
     manifest = Manifest.load(manifest_path)
@@ -270,15 +270,14 @@ def _find_component_file(source_dir: str, name: str) -> tuple:
             return filepath, comp.type_code
 
     # Fall back to scanning directories
-    search_dirs = {
-        "modules": (_TYPE_STD_MODULE, ".bas"),
-        "classes": (_TYPE_CLASS_MODULE, ".cls"),
-        "sheets": (_TYPE_DOCUMENT, ".bas"),
-    }
-    for dirname, (type_code, ext) in search_dirs.items():
-        candidate = os.path.join(source_dir, dirname, f"{name}{ext}")
-        if os.path.exists(candidate):
-            return candidate, type_code
+    for type_code, info in VB_COMP_TYPES.items():
+        dirname, ext = info["dir"], info["ext"]
+        directory = Path(source_dir) / dirname
+        if directory.is_dir():
+            expected = (name + ext).casefold()
+            for candidate in directory.iterdir():
+                if candidate.name.casefold() == expected and candidate.is_file():
+                    return str(candidate), type_code
 
     return None, None
 
@@ -288,23 +287,17 @@ def _scan_source_dir(source_dir: str) -> Manifest:
     from xlvbatools.vba.manifest import ComponentInfo, compute_file_hash
 
     components = []
-    scan_map = {
-        "modules": (1, ".bas", "standard_module"),
-        "classes": (2, ".cls", "class_module"),
-        "sheets": (100, ".bas", "document_module"),
-    }
-
-    for dirname, (type_code, ext, type_name) in scan_map.items():
+    for type_code, info in VB_COMP_TYPES.items():
+        dirname, ext, type_name = info["dir"], info["ext"], info["name"]
         dir_path = os.path.join(source_dir, dirname)
         if not os.path.isdir(dir_path):
             continue
         for fname in sorted(os.listdir(dir_path)):
-            if not fname.endswith(ext):
+            if not fname.casefold().endswith(ext):
                 continue
             name = os.path.splitext(fname)[0]
             filepath = os.path.join(dir_path, fname)
-            with open(filepath, encoding="utf-8") as fh:
-                line_count = sum(1 for _ in fh)
+            line_count = len(read_vba_text(filepath).splitlines())
             components.append(ComponentInfo(
                 name=name,
                 type_code=type_code,
@@ -317,15 +310,17 @@ def _scan_source_dir(source_dir: str) -> Manifest:
     return Manifest(components=components)
 
 
-def _create_backup(workbook_path: str, source_dir: str, limit: int = _DEFAULT_BACKUP_LIMIT):
+def _create_backup(workbook_path: str, source_dir: str, limit: int = _DEFAULT_BACKUP_LIMIT,
+                   snapshots_dir: str | None = None):
     """Create a backup of the workbook and VBA source as a rolling snapshot."""
     from xlvbatools.snapshot.manager import _SnapshotStore
     from xlvbatools.config.loader import load_config
-    config = load_config(os.path.dirname(workbook_path))
+    if snapshots_dir is None:
+        snapshots_dir = load_config(os.path.dirname(workbook_path)).snapshots_path
     mgr = _SnapshotStore(
         workbook_path=workbook_path,
         vba_source_dir=source_dir,
-        snapshots_dir=config.snapshots_path,
+        snapshots_dir=snapshots_dir,
         rolling_limit=limit,
     )
-    mgr.create(description="pre-injection_backup", milestone=False)
+    mgr.create(description="pre-injection_backup", _injection_backup=True)

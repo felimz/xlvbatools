@@ -29,7 +29,7 @@ class TestLogging:
             tool_name="test_verbose",
             log_dir=str(tmp_path),
         )
-        root = logging.getLogger()
+        root = logging.getLogger("xlvbatools")
         # Console handler should be at DEBUG level when verbose
         console_handlers = [h for h in root.handlers
                            if isinstance(h, logging.StreamHandler)
@@ -47,3 +47,19 @@ class TestLogging:
         result = get_latest_log(str(tmp_path))
         assert result is not None
         assert os.path.exists(result)
+
+
+@pytest.mark.unit
+def test_reconfiguration_preserves_host_logging_and_closes_previous_log(tmp_path):
+    import logging
+    from xlvbatools.logging import setup_logging
+
+    root = logging.getLogger()
+    host_handlers, host_level = tuple(root.handlers), root.level
+    setup_logging(log_dir=str(tmp_path), log_name="first")
+    package = logging.getLogger("xlvbatools")
+    previous = next(h for h in package.handlers if isinstance(h, logging.FileHandler))
+    setup_logging(log_dir=str(tmp_path), log_name="second")
+    assert previous.stream is None
+    assert previous not in package.handlers
+    assert (tuple(root.handlers), root.level) == (host_handlers, host_level)

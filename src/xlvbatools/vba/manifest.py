@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+from pathlib import Path, PureWindowsPath
 from dataclasses import dataclass, field, asdict
 from typing import List, Optional
 
@@ -69,6 +70,14 @@ class Manifest:
         components = [
             ComponentInfo(**c) for c in data.get("components", [])
         ]
+        root = Path(manifest_path).resolve().parent
+        for item in components:
+            # Paths in manifests written on Windows also work on POSIX.
+            relative = PureWindowsPath(item.file)
+            path = root.joinpath(*relative.parts)
+            if relative.anchor or ".." in relative.parts or not path.resolve().is_relative_to(root):
+                raise ValueError(f"Component file outside VBA source: {item.file}")
+            item.file = relative.as_posix()
         return cls(
             workbook=data.get("workbook", ""),
             extracted_at=data.get("extracted_at", ""),

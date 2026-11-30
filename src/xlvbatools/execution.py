@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
+import math
 import subprocess
 import time
 from types import MappingProxyType
@@ -33,6 +34,8 @@ def _freeze(value: Any) -> Any:
         return MappingProxyType({str(key): _freeze(item) for key, item in value.items()})
     if isinstance(value, (list, tuple)):
         return tuple(_freeze(item) for item in value)
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("operation arguments must contain finite numbers")
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     raise TypeError(
@@ -60,8 +63,8 @@ class OperationRequest:
     retry_transient: bool = False
 
     def __post_init__(self) -> None:
-        if self.timeout <= 0:
-            raise ValueError("timeout must be greater than zero")
+        if not math.isfinite(self.timeout) or self.timeout <= 0:
+            raise ValueError("timeout must be greater than zero and finite")
         if self.retry_transient and self.operation is not Operation.MODIFY:
             raise ValueError("transient retries are supported only for modification")
         object.__setattr__(self, "arguments", _freeze(self.arguments))
@@ -210,13 +213,19 @@ class IsolatedExecutor:
 
     @staticmethod
     def _transient_retry_reason(result: OperationResult[Any]) -> str | None:
-        """Recognize the existing idempotent modification COM failure set."""
+        """Retry an interrupted edit only while its changes were still unsaved."""
+        if result.phase != "modify":
+            return None
         cleanup = result.diagnostics.cleanup
         worker = result.diagnostics.worker_exit
         if (
             cleanup is None
             or cleanup.pid is None
             or cleanup.still_running
+            or cleanup.force_terminated
+            or cleanup.worker_terminated
+            or cleanup.workbook_save_error
+            or cleanup.workbook_close_error
             or worker is None
             or not worker.is_clean
         ):
@@ -224,7 +233,7 @@ class IsolatedExecutor:
         if result.diagnostics.dialog_events:
             return None
         error = result.error
-        if error is None:
+        if error is None or error.details.get("timed_out"):
             return None
         message = " ".join((
             error.message,

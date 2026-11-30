@@ -4,6 +4,36 @@ All notable changes are documented here. This project follows
 [Semantic Versioning](https://semver.org/) and the
 [Keep a Changelog](https://keepachangelog.com/) format.
 
+## [Unreleased]
+
+## [1.5.0] - 2026-11-30
+
+### Fixed
+
+- Lint distinguishes mismatched procedure terminators, tracks class member types
+  and error modes per procedure, and recognizes explicit object assignments
+  and `For Each` variables. Quoted strings and comments no longer trigger
+  headless UI or active-object checks. Duplicate public names in separate
+  standard modules produce a warning because module-qualified calls compile.
+
+- Preserve the workbook and VBA source when restore encounters a damaged
+  archive, a locked workbook, or a target at the rolling retention limit.
+  Serialize snapshot operations across threads and preserve manual checkpoints
+  when rotating injection backups.
+- Stage component exports before publication, retain binary UserForm resources,
+  and report missing component files and lossy encoding attempts as failures.
+- Keep executable VBA `End` statements in comparisons and correctly indent
+  nested blocks and consecutive procedures. Reuse the loaded module source
+  for file and workbook call analysis.
+- Read the worker's final ownership record on abrupt exit. Preserve startup
+  cleanup evidence and reject nonfinite timeouts before dispatch.
+- Preserve Excel dates and currency in inspection JSON and report the scope
+  of named ranges from the owning name. Improve configuration, search, and
+  modification errors and ignore Excel owner files during initialization.
+- Return VBA Function results in the macro details and retain COM errors in
+  diagnostics. Reconfiguring CLI logging closes its previous file handler and
+  preserves the host application's root logger.
+
 ## [1.4.1] - 2026-11-01
 
 ### Fixed

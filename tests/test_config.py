@@ -100,3 +100,23 @@ disabled_rules = ["PF001", "PF003"]
         from xlvbatools.config.loader import find_config
         monkeypatch.chdir(tmp_path)
         assert find_config() is None
+
+
+@pytest.mark.unit
+def test_configless_project_uses_explicit_start_directory(tmp_path):
+    from xlvbatools import Project
+
+    project = Project.from_config(tmp_path)
+    assert project.workbook == tmp_path / "workbook.xlsm"
+    assert project.settings.snapshots == tmp_path / "snapshots"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("entry", ['workbook = 42', 'snapshots = "bad"',
+                                    'backups.limit = true', 'lint.disabled_rules = "PF001"'])
+def test_invalid_toml_fields_raise_configuration_error(tmp_path, entry):
+    from xlvbatools import ConfigurationError, Project
+
+    (tmp_path / "xlvbatools.toml").write_text("[xlvbatools]\n" + entry)
+    with pytest.raises(ConfigurationError, match="xlvbatools.toml"):
+        Project.from_config(tmp_path)

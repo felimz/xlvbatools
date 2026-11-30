@@ -121,7 +121,20 @@ def _build(kind: str, output: Path, marker: Path | None) -> None:
             cell = None
             sheet = None
 
-        if kind == "runtime":
+        if kind == "userform":
+            component = workbook.VBProject.VBComponents.Add(3)
+            component.Name = "ReviewForm"
+            label = component.Designer.Controls.Add("Forms.Label.1", "StatusLabel", True)
+            label.Caption = "round-trip label"
+            label = None
+            component = None
+            component, code_module = _add_module(
+                workbook, "FormCheck",
+                'Public Function ReadCaption() As String\n'
+                '    ReadCaption = ReviewForm.StatusLabel.Caption\n'
+                '    Unload ReviewForm\nEnd Function\n',
+            )
+        elif kind == "runtime":
             pass
         elif kind == "compile_error":
             component, code_module = _add_module(
@@ -141,6 +154,15 @@ def _build(kind: str, output: Path, marker: Path | None) -> None:
                 "    Dim FileCount As Long\n"
                 "End Sub\n",
             )
+        elif kind == "qualified_lint":
+            for module in ("FirstModule", "SecondModule"):
+                _add_module(workbook, module, "Option Explicit\nPublic Sub SharedName()\nEnd Sub")
+            component, code_module = _add_module(workbook, "Caller", (
+                "Option Explicit\n"
+                "Public Static Sub RunBoth(ParamArray args() As Variant)\n"
+                "    FirstModule.SharedName: SecondModule.SharedName\n"
+                "End Sub"
+            ))
         elif kind == "startup_event":
             if marker is None:
                 raise ValueError("startup_event requires --marker")
@@ -215,11 +237,13 @@ def main() -> int:
         "--kind",
         required=True,
         choices=(
+            "qualified_lint",
             "minimal",
             "runtime",
             "compile_error",
             "duplicate_declaration",
             "startup_event",
+            "userform",
         ),
     )
     parser.add_argument("--output", type=Path, required=True)

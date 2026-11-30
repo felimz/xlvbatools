@@ -130,3 +130,26 @@ def test_timeout_preserves_unrelated_excel(
         assert unrelated_session.wb.Name
 
     assert unrelated_session.cleanup_result["still_running"] is False
+
+
+@pytest.mark.unit
+def test_macro_open_failure_keeps_owned_session_cleanup(monkeypatch):
+    from xlvbatools.macro import runner
+
+    class FailedOpen:
+        def __init__(self, *args, **kwargs):
+            self.phase = "workbook_open"
+            self.excel_pid = 1234
+            self.dialog_events = []
+            self.cleanup_result = {"pid": 1234, "exited_gracefully": True}
+
+        def __enter__(self):
+            raise RuntimeError("cannot open workbook")
+
+        def __exit__(self, *args):
+            pass
+
+    monkeypatch.setattr(runner, "ExcelSession", FailedOpen)
+    result = runner._run_macro_once("book.xlsm", "Main", None, 10, False, False, True, "id")
+    assert result["phase"] == "workbook_open"
+    assert result["cleanup"] == {"pid": 1234, "exited_gracefully": True}

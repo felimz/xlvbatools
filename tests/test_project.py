@@ -459,3 +459,53 @@ def test_live_lint_rejects_duplicate_declaration_and_closes_cleanly(
     assert new_only.metadata["known_issue_count"] == len(result.data)
     new_cleanup = new_only.require_clean_shutdown()
     assert new_cleanup.exited_gracefully is True
+
+@pytest.mark.excel
+def test_userform_controls_survive_extract_and_inject(userform_workbook, tmp_path):
+    project = Project.open(userform_workbook, source=tmp_path / "source")
+    extracted = project.extract(timeout=90)
+    extracted.require_success()
+    extracted.require_clean_shutdown()
+    assert (project.source / "forms/ReviewForm.frx").stat().st_size > 0
+
+    injected = project.inject(component="ReviewForm", timeout=90)
+    injected.require_success()
+    injected.require_clean_shutdown()
+    assert len(project.snapshots().list()) == 1
+    comparison = project.diff(component="ReviewForm", timeout=90)
+    assert comparison.require_success()[0].status == "identical"
+    comparison.require_clean_shutdown()
+
+    result = project.run("ReadCaption", save=False, timeout=90)
+    assert result.require_success().details["return_value"] == "round-trip label"
+    result.require_clean_shutdown()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("arguments", [{}, {"cell": "A1"}, {"name": "Input"},
+                                       {"cell": "A1", "formula": "=42", "value": 7}])
+def test_modify_rejects_empty_or_conflicting_edits_before_dispatch(tmp_path, arguments):
+    executor = RecordingExecutor([])
+    project = Project.open(tmp_path / "test.xlsm", executor=executor)
+    with pytest.raises(ValueError):
+        project.modify(**arguments)
+    assert not executor.requests
+
+
+@pytest.mark.excel
+def test_live_lint_qualified_duplicate_public_names_compile(qualified_lint_workbook):
+    result = Project.open(qualified_lint_workbook).lint_workbook(compile_test=True)
+    findings = result.require_success()
+    result.require_clean_shutdown()
+    assert [(i.rule_id, i.severity) for i in findings if i.rule_id in {"DP001", "SD005", "CT001"}] == [
+        ("DP001", "WARNING"),
+    ]
+
+
+@pytest.mark.unit
+def test_source_lint_accepts_single_rule_and_severity_strings(tmp_path):
+    source = tmp_path / "Example.bas"
+    source.write_text("Option Explicit\nFunction Value() As Long\nEnd Sub")
+    result = Project.open(tmp_path / "book.xlsm").lint_source(source, rules="sb001", severities="error")
+    assert [(issue.rule_id, issue.line_num) for issue in result.data] == [("SB001", 3)]
+    assert not result.success

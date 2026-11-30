@@ -438,3 +438,49 @@ def test_combined_range_data_and_screenshot_share_one_clean_session(
     assert capture["attempts"][-1]["window"]["target_range"] == "$A$1:$B$2"
     assert capture["attempts"][-1]["metrics"]["meaningful_pixel_count"] > 64
     assert output_json.is_file()
+
+
+@pytest.mark.unit
+def test_named_range_scope_comes_from_its_owner():
+    from types import SimpleNamespace
+    from xlvbatools.workbook.dumper import dump_named_ranges
+
+    values = [
+        SimpleNamespace(Name=name, RefersTo="=Data!$A$1", RefersToRange=SimpleNamespace(
+            Rows=SimpleNamespace(Count=1), Columns=SimpleNamespace(Count=1), Value=42,
+        ))
+        for name in ("GlobalInput", "'Cost Sheet'!LocalInput")
+    ]
+    result = dump_named_ranges(SimpleNamespace(Names=SimpleNamespace(
+        Count=2, Item=lambda index: values[index - 1],
+    )))
+    assert result["GlobalInput"]["scope"] == "Workbook"
+    assert result["'Cost Sheet'!LocalInput"]["scope"] == "Cost Sheet"
+
+
+@pytest.mark.excel
+def test_native_date_currency_and_named_scope_reach_the_json_result(minimal_workbook, tmp_path):
+    import json
+    from xlvbatools import Project
+    from xlvbatools.core.session import ExcelSession
+
+    with ExcelSession(minimal_workbook, save_on_exit=True) as session:
+        sheet = session.wb.Worksheets("Sheet1")
+        sheet.Range("A1").Formula = "=DATE(2026,1,2)"
+        sheet.Range("A1").NumberFormat = "yyyy-mm-dd"
+        sheet.Range("B1").Value = 12.34
+        sheet.Range("B1").NumberFormat = "$0.00"
+        session.wb.Names.Add(Name="DeliveryDate", RefersTo="=Sheet1!$A$1")
+        sheet = None
+
+    target = tmp_path / "inspect.json"
+    result = Project.open(minimal_workbook).inspect(
+        "Sheet1", include_screenshots=False, output_json=target,
+    )
+    data = result.require_success().workbook_data
+    result.require_clean_shutdown()
+    assert data == json.loads(target.read_text(encoding="utf-8"))
+    assert data["named_ranges"]["DeliveryDate"]["scope"] == "Workbook"
+    cells = data["sheets"]["Sheet1"]["cells"]
+    assert str(cells["A1"]["value"]).startswith("2026-01-02")
+    assert float(cells["B1"]["value"]) == 12.34

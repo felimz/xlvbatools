@@ -95,7 +95,22 @@ Paths are resolved at construction. Workbooks must use `.xlsm`, `.xlsb`, or
 | `snapshots()` | no | `SnapshotService` |
 
 All Excel-backed calls cross the configured `Executor`. Raw COM proxies never
-leave the worker.
+leave the worker. Timeouts must be finite and greater than zero.
+
+Bulk extraction stages all components before publishing the source tree and
+manifest. Keep exported UserForm `.frm` and `.frx` files together. Injection
+checks that each manifest component has a source file, including during a
+dry run. Actual import also checks the required binary form resources.
+An encoding error during import identifies source text the Windows VBA editor
+cannot represent.
+
+`modify` requires a cell or named range and a concrete edit. Choose a value
+or a formula for a cell write. Name creation uses `refers_to` and deletion
+uses `delete_name=True`.
+
+For a VBA Function, `result.require_success().details["return_value"]`
+contains its scalar or array result. Dates and currency travel as strings.
+For object returns, `return_value_omitted` identifies the unsupported type.
 
 ### Inspection
 
@@ -245,7 +260,18 @@ snapshots.restore(record)
 
 `SnapshotService` returns immutable `SnapshotRecord` values. Snapshot metadata
 is written atomically under an operating-system file lock; missing snapshots
-raise `SnapshotNotFoundError` during restore or diff.
+raise `SnapshotNotFoundError` during restore or diff. A damaged workbook or
+missing source archive raises `SnapshotError` before the restore writes to the
+project. New checkpoints include a checksum for the entire source archive.
+Older checkpoints with unpacked source directories remain readable.
+
+Keep the snapshot directory separate from the source tree. The safety snapshot
+records the current project before a restore and rolling retention runs after
+a successful restore. If the workbook is missing, the safety snapshot pairs
+surviving source edits with the verified workbook from the requested snapshot.
+Its description identifies that recovery case. A failed restore can temporarily leave an extra safety
+checkpoint for recovery. Injection writes its backups to the project's snapshot
+directory. Its backup limit rotates prior injection backups.
 
 ## OperationResult
 

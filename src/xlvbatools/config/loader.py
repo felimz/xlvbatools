@@ -10,11 +10,13 @@ xlvbatools.toml is found, or return defaults.
 
 import logging
 import os
-import sys
+import tomllib
 
 from xlvbatools.config.schema import (
     XlvbaConfig, SnapshotConfig, BackupConfig, LintConfig,
 )
+
+from xlvbatools.errors import ConfigurationError
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +43,7 @@ def load_config(start_dir: str | None = None) -> XlvbaConfig:
 
     if config_path is None:
         logger.debug("No xlvbatools.toml found, using defaults")
-        return XlvbaConfig()
+        return XlvbaConfig(config_dir=os.path.abspath(start_dir or os.getcwd()))
 
     logger.info(f"Loading config from: {config_path}")
     return _parse_toml(config_path)
@@ -55,7 +57,7 @@ def find_config(start_dir: str | None = None) -> str | None:
     """
     current = os.path.abspath(start_dir or os.getcwd())
 
-    for _ in range(50):  # Safety limit
+    while True:
         candidate = os.path.join(current, CONFIG_FILENAME)
         if os.path.isfile(candidate):
             return candidate
@@ -70,31 +72,24 @@ def find_config(start_dir: str | None = None) -> str | None:
 
 def _parse_toml(config_path: str) -> XlvbaConfig:
     """Parse a TOML file into an XlvbaConfig."""
-    # Python 3.11+ has tomllib built-in
-    if sys.version_info >= (3, 11):
-        import tomllib
-    else:
-        try:
-            import tomllib
-        except ImportError:
-            try:
-                import tomli as tomllib
-            except ImportError:
-                logger.warning(
-                    "Neither tomllib (Python 3.11+) nor tomli found. "
-                    "Install tomli for Python < 3.11: pip install tomli"
-                )
-                return XlvbaConfig()
+    try:
+        with open(config_path, "rb") as f:
+            data = tomllib.load(f)
+    except tomllib.TOMLDecodeError as error:
+        raise ConfigurationError(f"Invalid TOML in {config_path}: {error}") from error
 
-    with open(config_path, "rb") as f:
-        data = tomllib.load(f)
+    def table(parent, key):
+        value = parent.get(key, {})
+        if not isinstance(value, dict):
+            raise ConfigurationError(f"{key} must be a TOML table in {config_path}")
+        return value
 
-    section = data.get("xlvbatools", {})
+    section = table(data, "xlvbatools")
 
     # Build nested configs
-    snap_data = section.get("snapshots", {})
-    backup_data = section.get("backups", {})
-    lint_data = section.get("lint", {})
+    snap_data = table(section, "snapshots")
+    backup_data = table(section, "backups")
+    lint_data = table(section, "lint")
 
     cfg = XlvbaConfig(
         workbook=section.get("workbook", "workbook.xlsm"),
@@ -117,7 +112,6 @@ def _parse_toml(config_path: str) -> XlvbaConfig:
 
     errors = cfg.validate()
     if errors:
-        for err in errors:
-            logger.warning(f"Config validation: {err}")
+        raise ConfigurationError(f"Invalid configuration in {config_path}: " + "; ".join(errors))
 
     return cfg

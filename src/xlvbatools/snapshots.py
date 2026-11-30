@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from zipfile import BadZipFile
 from typing import Any, Iterator, Mapping
 
 from xlvbatools.errors import SnapshotError, SnapshotNotFoundError
@@ -18,7 +19,7 @@ def _translate_store_errors(action: str) -> Iterator[None]:
         yield
     except SnapshotError:
         raise
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, BadZipFile) as error:
         raise SnapshotError(f"Could not {action} snapshot data: {error}") from error
 
 
@@ -124,7 +125,7 @@ class SnapshotService:
         description: str = "",
         milestone: bool = False,
     ) -> SnapshotRecord:
-        with _translate_store_errors("create"):
+        with _translate_store_errors("create"), self._store._lock():
             snapshot_id = self._store.create(
                 description=description,
                 milestone=milestone,
@@ -156,7 +157,7 @@ class SnapshotService:
         safety_snapshot: bool = True,
     ) -> SnapshotRecord:
         """Restore one snapshot or raise a typed public error."""
-        with _translate_store_errors("restore"):
+        with _translate_store_errors("restore"), self._store._lock():
             resolved = self.info(identifier)
             if resolved is None:
                 raise SnapshotNotFoundError(
@@ -171,7 +172,7 @@ class SnapshotService:
 
     def diff(self, identifier: str | SnapshotRecord) -> str:
         """Return the source diff between a snapshot and the current project."""
-        with _translate_store_errors("diff"):
+        with _translate_store_errors("diff"), self._store._lock():
             resolved = self.info(identifier)
             if resolved is None:
                 raise SnapshotNotFoundError(

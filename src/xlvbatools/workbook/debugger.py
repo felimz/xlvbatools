@@ -44,13 +44,12 @@ def launch_debug_session(
         allow_macro_execution=True,
         allow_vbe_visible=True,
     ) as session:
-        excel = session.excel
-        excel.DisplayAlerts = True
+        session.excel.DisplayAlerts = True
 
         if open_vbe:
             print("Activating VBE window...")
             try:
-                excel.VBE.MainWindow.Visible = True
+                session.excel.VBE.MainWindow.Visible = True
                 print("VBE active. Set breakpoints, add watches, or step through code.")
             except Exception:
                 print("\n[NOTE] Could not open VBE automatically.")
