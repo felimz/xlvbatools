@@ -1,6 +1,6 @@
 ---
 trigger: glob
-globs: ["**/*.py", "pyproject.toml"]
+globs: "**/*.py, pyproject.toml"
 description: "Python API, packaging, versioning, isolation, and test rules for xlvbatools consumers."
 ---
 

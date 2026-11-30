@@ -25,8 +25,9 @@ refer to the same pinned installation:
 py -3.12 -m venv .venv
 & .\.venv\Scripts\python.exe -m pip install --upgrade pip
 
-# Replace X.Y.Z with the exact approved release.
-& .\.venv\Scripts\python.exe -m pip install "xlvbatools==X.Y.Z"
+$version = "1.5.0"
+$wheel = "https://github.com/felimz/xlvbatools/releases/download/v$version/xlvbatools-$version-py3-none-any.whl"
+& .\.venv\Scripts\python.exe -m pip install $wheel
 
 $xlvba = ".\.venv\Scripts\xlvba.exe"
 & $xlvba version --text

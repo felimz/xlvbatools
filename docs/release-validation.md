@@ -72,6 +72,31 @@ directory. Before publication, install the exact wheel from `dist` into a
 second fresh environment and verify it reports the release version. Publish
 that wheel and its matching source distribution without rebuilding them.
 
+### Running the suite against the installed wheel
+
+Build from a clean checkout of the proposed release commit. Install the wheel
+and its development dependencies in a fresh virtual environment outside that
+checkout. The pytest configuration normally adds `src` to the import path.
+Override that setting for the installed-wheel run, including pytest processes
+started by lifecycle tests. In PowerShell, with the consumer interpreter
+assigned to `$candidatePython`, run the following from the clean checkout.
+
+```powershell
+$env:PYTEST_ADDOPTS = "-o pythonpath=."
+try {
+    & $candidatePython -c "import pathlib, sys, xlvbatools; p = pathlib.Path(xlvbatools.__file__); print(p); assert p.is_relative_to(sys.prefix)"
+    if ($LASTEXITCODE) { throw "Installed package provenance check failed" }
+    & $candidatePython scripts/test.py all --log-file test-results/installed-wheel.log
+    if ($LASTEXITCODE) { throw "Installed wheel suite failed" }
+} finally {
+    Remove-Item Env:PYTEST_ADDOPTS
+}
+```
+
+Retain the release commit, SHA-256 digest of each artifact, test counts, and
+native Excel cleanup results with the release. Verify the published asset
+digests against those recorded before upload.
+
 ## Real-workbook acceptance
 
 Run at least one representative downstream workbook through the installed v1

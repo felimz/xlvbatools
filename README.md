@@ -11,12 +11,17 @@ caller.
 ## Install
 
 ```powershell
-python -m pip install xlvbatools
+python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.5.0/xlvbatools-1.5.0-py3-none-any.whl
 ```
 
 Python 3.11 or newer is supported. Excel-backed operations require Microsoft
 Excel on Windows. Source linting and source-code utilities do not require
 Excel.
+
+Version 1.5.0 preserves binary UserForm resources during VBA transfer and
+returns supported VBA Function values in `result.data.details["return_value"]`.
+Projects with a lint baseline should review findings after upgrading because
+several rule messages and severities have changed.
 
 For a complete copy-ready setup in PowerShell and Python, including common
 flags and result handling, start with [Get started](docs/get-started.md).
