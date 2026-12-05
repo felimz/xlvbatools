@@ -102,6 +102,34 @@ class TestCallGraph:
 
 
 @pytest.mark.unit
+def test_calls_after_declarations_reach_graph_and_unused_procedure_lint(tmp_path):
+    from xlvbatools.analysis.preflight import lint_files
+    from xlvbatools.vba.dependency import build_call_graph
+
+    (tmp_path / "Geometry.bas").write_text(
+        "Public Sub FirstAxis()\n"
+        "    Dim peak As Double: peak = Largest(1, 2)\n"
+        "    Debug.Print \"Dim text: Unused()\" ' ignored: Unused()\n"
+        "    Rem\tignored: Unused()\n"
+        "End Sub\n"
+        "Public Sub SecondAxis(): Static peak As Double: peak = Largest( _\n"
+        "    3, 4): Rem ignored: Unused()\n"
+        "End Sub\n"
+        "Private Function Largest(a As Double, b As Double) As Double\n"
+        "End Function\n"
+        "Private Sub Unused()\nEnd Sub\n"
+    )
+    graph = build_call_graph(str(tmp_path))
+    assert graph.edges == [
+        ("Geometry.FirstAxis", "Geometry.Largest"),
+        ("Geometry.SecondAxis", "Geometry.Largest"),
+    ]
+    assert [issue.procedure for issue in lint_files(str(tmp_path)) if issue.rule_id == "DC003"] == [
+        "Unused",
+    ]
+
+
+@pytest.mark.unit
 def test_calls_with_arguments_resolve_local_and_qualified_duplicates(tmp_path):
     from xlvbatools.vba.dependency import build_call_graph
 

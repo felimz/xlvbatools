@@ -6,6 +6,14 @@ All notable changes are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.5.5] - 2026-12-05
+
+### Fixed
+
+- Recognize procedure calls after a colon-separated VBA declaration. The call
+  graph now includes those calls, so lint rule `DC003` no longer reports the
+  called private procedure as unused.
+
 ## [1.5.4] - 2026-12-05
 
 ### Added

@@ -23,6 +23,7 @@ from collections import defaultdict
 
 from xlvbatools.analysis._builtins import VBA_CALL_GRAPH_BUILTINS as _BUILTINS
 from xlvbatools.analysis.project_context import STANDARD_MODULE, VBAModuleSource, module_kind_from_path
+from xlvbatools.analysis.rules import _statements
 from xlvbatools.vba._io import read_vba_lines
 
 logger = logging.getLogger(__name__)
@@ -35,7 +36,6 @@ _PROC_DEF_RE = re.compile(
     re.IGNORECASE,
 )
 _PROC_END_RE = re.compile(r"^End\s+(Sub|Function|Property)\b", re.IGNORECASE)
-_REM_COMMENT_RE = re.compile(r"(?:^|:)\s*Rem\b", re.IGNORECASE)
 _DECL_STMT_RE = re.compile(
     r"^(?:Dim|Private|Public|Global|Const|Static|ReDim|Declare|Enum|Type)\b",
     re.IGNORECASE,
@@ -124,11 +124,13 @@ def _module_call_graph(modules: list[VBAModuleSource]) -> CallGraph:
     qualified: dict[str, str] = {}
     public: dict[str, set[str]] = defaultdict(set)
 
-    for source in modules:
+    # Both passes need VBA statement boundaries, including statements that
+    # follow a declaration or procedure header on the same physical line.
+    module_statements = [(source, _statements(source.lines)) for source in modules]
+    for source, statements in module_statements:
         module = source.name
         graph.modules.add(module)
-        for i, line in enumerate(source.lines, start=1):
-            stripped = line.strip()
+        for i, stripped in statements:
             m = _PROC_DEF_RE.match(stripped)
             if m:
                 access = (m.group(1) or "Public").strip()
@@ -163,12 +165,10 @@ def _module_call_graph(modules: list[VBAModuleSource]) -> CallGraph:
                 ):
                     public[name.casefold()].add(qname)
 
-    for source in modules:
+    for source, statements in module_statements:
         module = source.name
         current_proc = None
-        for line in source.lines:
-            stripped = line.strip()
-
+        for _, stripped in statements:
             # Track current procedure
             m = _PROC_DEF_RE.match(stripped)
             if m:
@@ -179,23 +179,10 @@ def _module_call_graph(modules: list[VBAModuleSource]) -> CallGraph:
                 current_proc = None
                 continue
 
-            if current_proc is None:
+            if current_proc is None or _DECL_STMT_RE.match(stripped):
                 continue
 
-            # Skip comments
-            if stripped.startswith("'") or stripped.lower().startswith("rem "):
-                continue
-
-            # Find potential call sites
-            # Remove string literals to avoid false positives
-            clean = _remove_strings(stripped)
-
-            # Remove inline comments starting with ' to prevent matching calls in comments
-            clean = clean.partition("'")[0]
-            clean = _REM_COMMENT_RE.split(clean, maxsplit=1)[0].strip()
-            if not clean or _DECL_STMT_RE.match(clean):
-                continue
-            clean = _AS_TYPE_RE.sub("", clean)
+            clean = _AS_TYPE_RE.sub("", _remove_strings(stripped))
 
             for match in _TOKEN_CALL_RE.finditer(clean):
                 callee = match.group("callee")

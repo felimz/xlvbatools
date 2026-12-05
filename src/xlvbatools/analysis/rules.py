@@ -1754,8 +1754,9 @@ def _strip_trailing_comment(line: str) -> str:
             in_string = not in_string
         elif line[i] == "'" and not in_string:
             return line[:i].rstrip()
-        elif (not in_string and line[i:i+4].lower() == "rem "
-                and (i == 0 or line[i - 1].isspace() or line[i - 1] == ":")):
+        elif (not in_string and line[i:i+3].lower() == "rem"
+                and (i == 0 or line[i - 1].isspace() or line[i - 1] == ":")
+                and (i + 3 == len(line) or line[i + 3].isspace() or line[i + 3] == ":")):
             return line[:i].rstrip()
         i += 1
     return line.rstrip()
