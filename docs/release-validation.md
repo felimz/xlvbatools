@@ -17,6 +17,15 @@ Excel-backed tests require Windows, desktop Excel, and Trust Center access to
 the VBA project object model. Do not substitute an interpreter inherited from
 an agent host.
 
+## Python 3.15 compatibility
+
+The [published 1.5.1 wheel](https://github.com/felimz/xlvbatools/releases/tag/v1.5.1)
+passed all 519 upstream tests on Windows x64 with CPython 3.15.2, pywin32
+312, Pillow 13.0.0, and desktop Excel. The run included 50 consecutive macro
+calls and 25 workflows with owned-process cleanup checks. Tests imported the
+installed wheel from the Python 3.15 environment. The wheel's SHA-256 digest
+was `e3f993622c7f2ff2dcd2462ec2692fb5d9c7e73762ad30e73a4e9e59355d7f3b`.
+
 ## Validation tiers
 
 ```powershell

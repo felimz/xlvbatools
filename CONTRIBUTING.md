@@ -37,9 +37,9 @@ exclude known vulnerable versions. Runtime and isolated-build security floors
 are also declared in `pyproject.toml`. Python 3.11 is the minimum because the
 patched Pillow 13 release does not support Python 3.10.
 
-The Dependency security workflow audits Windows and Linux on Python 3.11 and
-3.14 daily, on pull requests, and on pushes to `main`. It freezes all installed
-third-party packages, including packaging and audit tools, then runs
+The Dependency security workflow audits Windows and Linux on Python 3.11,
+3.14, and 3.15 daily, on pull requests, and on pushes to `main`. It freezes
+all installed third-party packages, including packaging and audit tools, then runs
 `pip-audit` against current advisories. The local editable xlvbatools package
 is excluded because its source is covered by repository checks. Each job
 fails on a vulnerability or audit error and uploads its JSON report.

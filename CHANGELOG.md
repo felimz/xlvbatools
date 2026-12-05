@@ -6,6 +6,13 @@ All notable changes are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-04
+
+### Changed
+
+- Declare Python 3.15 support and include it in offline CI, dependency audits,
+  wheel installation tests, and the Windows Excel acceptance workflow.
+
 ## [1.5.1] - 2026-12-04
 
 ### Fixed

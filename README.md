@@ -11,12 +11,13 @@ caller.
 ## Install
 
 ```powershell
-python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.5.1/xlvbatools-1.5.1-py3-none-any.whl
+python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.5.2/xlvbatools-1.5.2-py3-none-any.whl
 ```
 
-Python 3.11 or newer is supported. Excel-backed operations require Microsoft
-Excel on Windows. Source linting and source-code utilities do not require
-Excel.
+Python 3.11 through 3.15 are supported. On Windows, use
+`py -3.15 -m venv .venv` to create a Python 3.15 environment. Excel-backed
+operations require desktop Excel on Windows. Source linting and source-code
+utilities do not require Excel.
 
 Version 1.5.1 improves Excel shutdown after a failed workbook open and
 reports how long Excel takes to exit after the worker calls Quit. Version

@@ -18,14 +18,15 @@ implementation subpackages.
 - no Excel installation for extracted-source lint, search, format, or graph
   operations.
 
-Use a project-local virtual environment so the command and Python import always
-refer to the same pinned installation:
+The following example uses standard 64-bit CPython 3.15 on Windows.
+If you use the Python install manager, `py install 3.15` installs this
+interpreter. Run the remaining commands from the project directory.
 
 ```powershell
-py -3.12 -m venv .venv
+py -3.15 -m venv .venv
 & .\.venv\Scripts\python.exe -m pip install --upgrade pip
 
-$version = "1.5.1"
+$version = "1.5.2"
 $wheel = "https://github.com/felimz/xlvbatools/releases/download/v$version/xlvbatools-$version-py3-none-any.whl"
 & .\.venv\Scripts\python.exe -m pip install $wheel
 
