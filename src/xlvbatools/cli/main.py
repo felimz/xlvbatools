@@ -36,7 +36,7 @@ def main(args: Sequence[str] | None = None) -> None:
         if getattr(namespace, "output_format", "json") == "json":
             from xlvbatools import OperationResult
 
-            result = OperationResult.failed(
+            result: OperationResult[None] = OperationResult.failed(
                 namespace.command or "cli",
                 error,
                 phase="cli",

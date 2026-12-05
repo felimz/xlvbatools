@@ -347,29 +347,10 @@ def test_shape_dump_uses_textframe2_when_legacy_textframe_is_empty():
 
 
 @pytest.mark.excel
-def test_live_dump_reports_partial_rich_text_runs(minimal_workbook):
+def test_live_dump_reports_partial_rich_text_runs(rich_text_workbook):
     from xlvbatools import Project
-    from xlvbatools.core.session import ExcelSession
 
-    sheet = None
-    cell = None
-    characters = None
-    with ExcelSession(minimal_workbook, save_on_exit=True) as session:
-        sheet = session.wb.Worksheets("Sheet1")
-        cell = sheet.Range("A1")
-        cell.Value = "BoldPlain"
-        cell.Font.Bold = False
-        cell.Font.Italic = False
-        characters = cell.GetCharacters(1, 4)
-        characters.Font.Bold = True
-        characters = None
-        characters = cell.GetCharacters(5, 5)
-        characters.Font.Italic = True
-        characters = None
-        cell = None
-        sheet = None
-
-    result = Project.open(minimal_workbook).inspect(
+    result = Project.open(rich_text_workbook).inspect(
         ["Sheet1"], include_data=True, include_screenshots=False,
         include_rich_text=True,
     )
@@ -459,22 +440,12 @@ def test_named_range_scope_comes_from_its_owner():
 
 
 @pytest.mark.excel
-def test_native_date_currency_and_named_scope_reach_the_json_result(minimal_workbook, tmp_path):
+def test_native_date_currency_and_named_scope_reach_the_json_result(date_currency_workbook, tmp_path):
     import json
     from xlvbatools import Project
-    from xlvbatools.core.session import ExcelSession
-
-    with ExcelSession(minimal_workbook, save_on_exit=True) as session:
-        sheet = session.wb.Worksheets("Sheet1")
-        sheet.Range("A1").Formula = "=DATE(2026,1,2)"
-        sheet.Range("A1").NumberFormat = "yyyy-mm-dd"
-        sheet.Range("B1").Value = 12.34
-        sheet.Range("B1").NumberFormat = "$0.00"
-        session.wb.Names.Add(Name="DeliveryDate", RefersTo="=Sheet1!$A$1")
-        sheet = None
 
     target = tmp_path / "inspect.json"
-    result = Project.open(minimal_workbook).inspect(
+    result = Project.open(date_currency_workbook).inspect(
         "Sheet1", include_screenshots=False, output_json=target,
     )
     data = result.require_success().workbook_data

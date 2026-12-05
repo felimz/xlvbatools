@@ -89,6 +89,7 @@ def _macro_step(
             message,
             phase=str(macro_result.get("phase") or "macro_execution"),
             code="macro_failed",
+            error_type=macro_result.get("error_type"),
             data=data,
             details={
                 "com_error": macro_result.get("com_error"),
@@ -159,6 +160,7 @@ def _inspect_step(
             str(error),
             phase=error.phase,
             code=error.code,
+            error_type=type(error).__name__,
             details=error.details,
         ) from error
     return inspection, "complete"
@@ -171,12 +173,14 @@ class _StepFailure(Exception):
         *,
         phase: str,
         code: str,
+        error_type: str | None = None,
         data: Mapping[str, Any] | None = None,
         details: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.phase = phase
         self.code = code
+        self.error_type = error_type
         self.data = dict(data) if data is not None else None
         self.details = dict(details or {})
 
@@ -298,7 +302,7 @@ def execute_workflow(arguments: Mapping[str, Any], reporter: Any) -> dict[str, A
                         "error": _error(
                             str(error),
                             code=error.code,
-                            error_type=type(error).__name__,
+                            error_type=error.error_type,
                             details=error.details,
                         ),
                         "dialog_events": _dialog_events_after(session, event_sequence),
@@ -384,10 +388,16 @@ def execute_workflow(arguments: Mapping[str, Any], reporter: Any) -> dict[str, A
         primary_error = str(cleanup["workbook_close_error"])
         outer_error = _error(primary_error, code="workbook_close_failed")
     if cleanup.get("still_running"):
-        success = False
-        phase = "cleanup"
-        primary_error = f"Owned Excel PID {session.excel_pid} remained running after cleanup"
-        outer_error = _error(primary_error, code="cleanup_failed")
+        cleanup_msg = f"Owned Excel PID {session.excel_pid} remained running after cleanup"
+        if success:
+            success = False
+            phase = "cleanup"
+            primary_error = cleanup_msg
+            outer_error = _error(cleanup_msg, code="cleanup_failed")
+        else:
+            success = False
+            if outer_error is not None:
+                outer_error.setdefault("details", {})["cleanup_error"] = cleanup_msg
     if success:
         phase = "complete"
 

@@ -1,5 +1,6 @@
 """Suite taxonomy plus offline and disposable-workbook fixtures."""
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,15 +20,33 @@ WORKBOOK_FACTORY = Path(__file__).resolve().parent / "_workbook_factory.py"
 PRIMARY_TEST_TIERS = frozenset({
     "unit", "integration", "excel", "distribution", "external",
 })
-LIVE_EXCEL_FIXTURES = frozenset({
-    "minimal_workbook",
-    "runtime_error_workbook",
-    "compile_error_workbook",
-    "duplicate_declaration_workbook",
-    "startup_event_workbook",
-    "userform_workbook",
-    "qualified_lint_workbook",
-})
+FIXTURE_TO_KIND: dict[str, str] = {
+    "minimal_workbook": "minimal",
+    "runtime_error_workbook": "runtime",
+    "compile_error_workbook": "compile_error",
+    "duplicate_declaration_workbook": "duplicate_declaration",
+    "startup_event_workbook": "startup_event",
+    "userform_workbook": "userform",
+    "qualified_lint_workbook": "qualified_lint",
+    "rich_text_workbook": "rich_text",
+    "date_currency_workbook": "date_currency",
+    "gridlines_true_workbook": "gridlines_true",
+    "gridlines_false_workbook": "gridlines_false",
+}
+KIND_TO_FILENAME: dict[str, str] = {
+    "minimal": "minimal.xlsm",
+    "runtime": "runtime_error.xlsm",
+    "compile_error": "compile_error.xlsm",
+    "duplicate_declaration": "duplicate_declaration.xlsm",
+    "startup_event": "startup_event.xlsm",
+    "userform": "userform.xlsm",
+    "qualified_lint": "qualified_lint.xlsm",
+    "rich_text": "rich_text.xlsm",
+    "date_currency": "date_currency.xlsm",
+    "gridlines_true": "gridlines_true.xlsm",
+    "gridlines_false": "gridlines_false.xlsm",
+}
+LIVE_EXCEL_FIXTURES = frozenset(FIXTURE_TO_KIND)
 SMOKE_EXCEL_FIXTURES = frozenset({"minimal_workbook"})
 
 
@@ -42,6 +61,41 @@ def pytest_addoption(parser):
             "suite; may be repeated"
         ),
     )
+    parser.addoption(
+        "--xlvba-fixture-dir",
+        default=None,
+        metavar="DIR",
+        help="reuse pre-built disposable Excel workbook templates from DIR",
+    )
+    parser.addoption(
+        "--wheel-path",
+        default=None,
+        metavar="PATH",
+        help="reuse a pre-built xlvbatools wheel in distribution tests",
+    )
+    parser.addoption(
+        "--stress-profile",
+        choices=("soak", "release"),
+        default=None,
+        help="stress iteration budget: soak (full 50/25/10) or release (10/5/5)",
+    )
+
+
+def pytest_configure(config):
+    fixture_dir = config.getoption("--xlvba-fixture-dir")
+    if fixture_dir:
+        os.environ["XLVBA_FIXTURE_DIR"] = str(Path(fixture_dir).resolve())
+    wheel_path = config.getoption("--wheel-path")
+    if wheel_path:
+        os.environ["XLVBA_WHEEL_PATH"] = str(Path(wheel_path).resolve())
+    stress_profile = config.getoption("--stress-profile")
+    if stress_profile:
+        os.environ["XLVBA_STRESS_PROFILE"] = stress_profile
+
+
+def get_stress_profile() -> str:
+    profile = os.environ.get("XLVBA_STRESS_PROFILE", "soak").strip().lower()
+    return profile if profile in {"soak", "release"} else "soak"
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -82,24 +136,23 @@ def pytest_collection_modifyitems(items):
         raise pytest.UsageError("Invalid test taxonomy:\n" + "\n".join(errors))
 
 
-def _build_workbook(kind: str, output: Path, *, marker: Path | None = None) -> str:
-    """Build a fixture in a child process so pytest never owns factory COM."""
+def _build_workbook_batch(batch_dir: Path, kinds: tuple[str, ...]) -> None:
+    """Build all needed templates in one child Excel process."""
     if sys.platform != "win32":
         pytest.skip("Live Excel tests require Windows")
+    if not kinds:
+        return
 
     command = [
         sys.executable,
         "-X",
         "faulthandler",
         str(WORKBOOK_FACTORY),
-        "--kind",
-        kind,
-        "--output",
-        str(output),
+        "--batch-dir",
+        str(batch_dir),
+        "--kinds",
+        ",".join(kinds),
     ]
-    if marker is not None:
-        command.extend(("--marker", str(marker)))
-
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
         try:
             completed = subprocess.run(
@@ -107,19 +160,73 @@ def _build_workbook(kind: str, output: Path, *, marker: Path | None = None) -> s
                 cwd=ROOT,
                 stdout=log,
                 stderr=subprocess.STDOUT,
-                timeout=120,
+                timeout=180,
             )
         except subprocess.TimeoutExpired:
-            pytest.fail(f"Timed out while creating {kind} Excel fixture")
+            pytest.fail(
+                f"Timed out while creating Excel fixtures ({', '.join(kinds)})"
+            )
         log.seek(0)
         output_text = log.read()
 
-    if completed.returncode != 0 or not output.is_file():
+    missing = [
+        KIND_TO_FILENAME[kind]
+        for kind in kinds
+        if not (batch_dir / KIND_TO_FILENAME[kind]).is_file()
+    ]
+    if completed.returncode != 0 or missing:
         pytest.fail(
-            f"Could not create {kind} Excel fixture (exit "
+            f"Could not create Excel fixtures {missing} (exit "
             f"{completed.returncode}):\n{output_text}"
         )
-    return str(output)
+
+
+def _ensure_template(template_dir: Path, kind: str) -> Path:
+    path = template_dir / KIND_TO_FILENAME[kind]
+    if not path.is_file():
+        _build_workbook_batch(template_dir, (kind,))
+    return path
+
+
+@pytest.fixture(scope="session")
+def _workbook_template_dir(request, tmp_path_factory) -> Path:
+    if sys.platform != "win32":
+        pytest.skip("Live Excel tests require Windows")
+
+    configured = (
+        request.config.getoption("--xlvba-fixture-dir")
+        or os.environ.get("XLVBA_FIXTURE_DIR")
+    )
+    if configured:
+        template_dir = Path(configured).resolve()
+        template_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        template_dir = tmp_path_factory.mktemp("excel_templates")
+
+    needed_kinds: list[str] = []
+    seen: set[str] = set()
+    for item in request.session.items:
+        for name in item.fixturenames:
+            kind = FIXTURE_TO_KIND.get(name)
+            if kind is not None and kind not in seen:
+                seen.add(kind)
+                needed_kinds.append(kind)
+
+    missing_kinds = tuple(
+        kind
+        for kind in needed_kinds
+        if not (template_dir / KIND_TO_FILENAME[kind]).is_file()
+    )
+    if missing_kinds:
+        _build_workbook_batch(template_dir, missing_kinds)
+    return template_dir
+
+
+def _copy_template(template_dir: Path, kind: str, tmp_path: Path) -> str:
+    source = _ensure_template(template_dir, kind)
+    destination = tmp_path / KIND_TO_FILENAME[kind]
+    shutil.copy2(source, destination)
+    return str(destination)
 
 
 @pytest.fixture
@@ -127,73 +234,61 @@ def fixtures_dir():
     return str(FIXTURES_DIR)
 
 
-@pytest.fixture(scope="session")
-def _minimal_workbook_template(tmp_path_factory):
-    path = tmp_path_factory.mktemp("excel_templates") / "minimal.xlsm"
-    return _build_workbook("minimal", path)
+@pytest.fixture
+def minimal_workbook(_workbook_template_dir, tmp_path):
+    return _copy_template(_workbook_template_dir, "minimal", tmp_path)
 
 
 @pytest.fixture
-def minimal_workbook(_minimal_workbook_template, tmp_path):
-    path = tmp_path / "minimal.xlsm"
-    shutil.copy2(_minimal_workbook_template, path)
-    return str(path)
-
-
-@pytest.fixture(scope="session")
-def _runtime_error_workbook_template(tmp_path_factory):
-    path = tmp_path_factory.mktemp("excel_runtime_templates") / "runtime_error.xlsm"
-    return _build_workbook("runtime", path)
+def runtime_error_workbook(_workbook_template_dir, tmp_path):
+    return _copy_template(_workbook_template_dir, "runtime", tmp_path)
 
 
 @pytest.fixture
-def runtime_error_workbook(_runtime_error_workbook_template, tmp_path):
-    path = tmp_path / "runtime_error.xlsm"
-    shutil.copy2(_runtime_error_workbook_template, path)
-    return str(path)
-
-
-@pytest.fixture(scope="session")
-def _compile_error_workbook_template(tmp_path_factory):
-    path = tmp_path_factory.mktemp("excel_compile_templates") / "compile_error.xlsm"
-    return _build_workbook("compile_error", path)
+def compile_error_workbook(_workbook_template_dir, tmp_path):
+    return _copy_template(_workbook_template_dir, "compile_error", tmp_path)
 
 
 @pytest.fixture
-def compile_error_workbook(_compile_error_workbook_template, tmp_path):
-    path = tmp_path / "compile_error.xlsm"
-    shutil.copy2(_compile_error_workbook_template, path)
-    return str(path)
-
-
-@pytest.fixture(scope="session")
-def _duplicate_declaration_workbook_template(tmp_path_factory):
-    path = (
-        tmp_path_factory.mktemp("excel_duplicate_templates")
-        / "duplicate_declaration.xlsm"
-    )
-    return _build_workbook("duplicate_declaration", path)
+def duplicate_declaration_workbook(_workbook_template_dir, tmp_path):
+    return _copy_template(_workbook_template_dir, "duplicate_declaration", tmp_path)
 
 
 @pytest.fixture
-def duplicate_declaration_workbook(
-    _duplicate_declaration_workbook_template, tmp_path,
-):
-    path = tmp_path / "duplicate_declaration.xlsm"
-    shutil.copy2(_duplicate_declaration_workbook_template, path)
-    return str(path)
+def userform_workbook(_workbook_template_dir, tmp_path):
+    return _copy_template(_workbook_template_dir, "userform", tmp_path)
 
 
 @pytest.fixture
-def userform_workbook(tmp_path):
-    return _build_workbook("userform", tmp_path / "userform.xlsm")
+def qualified_lint_workbook(_workbook_template_dir, tmp_path):
+    return _copy_template(_workbook_template_dir, "qualified_lint", tmp_path)
 
 
 @pytest.fixture
-def startup_event_workbook(tmp_path):
-    path = tmp_path / "startup_event.xlsm"
+def startup_event_workbook(_workbook_template_dir, tmp_path):
+    path = _copy_template(_workbook_template_dir, "startup_event", tmp_path)
     marker = tmp_path / "workbook_open_ran.txt"
-    return _build_workbook("startup_event", path, marker=marker), marker
+    return path, marker
+
+
+@pytest.fixture
+def rich_text_workbook(_workbook_template_dir, tmp_path):
+    return _copy_template(_workbook_template_dir, "rich_text", tmp_path)
+
+
+@pytest.fixture
+def date_currency_workbook(_workbook_template_dir, tmp_path):
+    return _copy_template(_workbook_template_dir, "date_currency", tmp_path)
+
+
+@pytest.fixture
+def gridlines_true_workbook(_workbook_template_dir, tmp_path):
+    return _copy_template(_workbook_template_dir, "gridlines_true", tmp_path)
+
+
+@pytest.fixture
+def gridlines_false_workbook(_workbook_template_dir, tmp_path):
+    return _copy_template(_workbook_template_dir, "gridlines_false", tmp_path)
 
 
 @pytest.fixture
@@ -251,8 +346,3 @@ End Property
     path = temp_vba_source / "classes" / "clsTest.cls"
     path.write_text(content, encoding="utf-8")
     return path
-
-
-@pytest.fixture
-def qualified_lint_workbook(tmp_path):
-    return _build_workbook("qualified_lint", tmp_path / "qualified.xlsm")

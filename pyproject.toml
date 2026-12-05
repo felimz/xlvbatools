@@ -101,3 +101,14 @@ warn_unused_configs = true
 warn_redundant_casts = true
 warn_unused_ignores = true
 no_implicit_optional = true
+
+[[tool.mypy.overrides]]
+module = [
+    "pythoncom",
+    "win32com",
+    "win32com.*",
+    "win32con",
+    "win32gui",
+    "win32process",
+]
+ignore_missing_imports = true

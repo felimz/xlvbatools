@@ -122,6 +122,7 @@ def _session_result(
     data: Any = None
     success = True
     primary_error = None
+    com_error = None
     try:
         with session:
             phase = operation
@@ -232,6 +233,8 @@ def _session_result(
     except Exception as error:
         success = False
         primary_error = str(error)
+        if hasattr(error, "hresult"):
+            com_error = ExcelSession._com_error(error)
         phase = session.phase if phase == "session_start" else phase
 
     cleanup = dict(session.cleanup_result)
@@ -251,6 +254,7 @@ def _session_result(
         "phase": phase,
         "data": data,
         "primary_error": primary_error,
+        "com_error": com_error,
         "dialog_events": [event.to_dict() for event in session.dialog_events],
         "cleanup": cleanup,
         "excel_pid": session.excel_pid,
@@ -305,7 +309,7 @@ def _dispatch(
             on_phase=reporter.phase,
         )
         envelope_keys = {
-            "success", "phase", "primary_error", "error_type", "traceback",
+            "success", "phase", "primary_error", "error", "error_type", "traceback",
             "dialog_events", "cleanup", "excel_pid", "elapsed_seconds", "com_error",
         }
         operation_data = {

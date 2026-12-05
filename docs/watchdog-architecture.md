@@ -16,7 +16,8 @@ The watchdog:
 
 1. enumerates top-level Win32 dialog windows;
 2. maps each window to a process with `GetWindowThreadProcessId`;
-3. accepts only dialogs owned by the worker's exact Excel PID;
+3. accepts all visible `#32770` dialogs owned by the worker's exact Excel PID
+   (including custom `MsgBox` titles and localized Office prompts);
 4. reads child text with bounded `WM_GETTEXTLENGTH` and `WM_GETTEXT` calls;
 5. falls back to `GetWindowTextW` when needed;
 6. preserves multiline text, control metadata, and event sequence.
@@ -44,8 +45,9 @@ owned by another process.
    consumes only newer events.
 5. Worker teardown closes the target workbook, keeps a disposable sentinel
    workbook alive while releasing the application proxy, releases the sentinel,
-   requests `WM_CLOSE` only on the exact PID-verified Excel window, and polls
-   that owned PID for graceful exit.
+   invokes `Application.Quit` through the retained raw `IDispatch` interface,
+   and waits on the owned Excel process handle with STA message pumping for
+   graceful exit.
 6. The watchdog remains active throughout that exit window because Excel/VBE
    can post a final compiler dialog after shutdown begins. It stops only after
    the graceful-exit decision and any exact-PID fallback complete.

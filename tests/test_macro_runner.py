@@ -53,12 +53,17 @@ def test_timeout_requires_positive_value():
     "trials", [1, pytest.param(10, marks=pytest.mark.stress)], ids=["single", "repeated"],
 )
 def test_open_error_releases_dispatch_proxies_before_quit(tmp_path, trials):
+    import os
+
     from xlvbatools import Project
     from xlvbatools.core.process import is_process_running
 
+    profile = os.environ.get("XLVBA_STRESS_PROFILE", "soak").strip().lower()
+    effective_trials = 5 if trials > 1 and profile == "release" else trials
+
     workbook = tmp_path / "invalid.xlsm"
     workbook.write_bytes(b"not an Excel workbook")
-    for trial in range(1, trials + 1):
+    for trial in range(1, effective_trials + 1):
         result = Project.open(workbook).run("NeverRuns", save=False, timeout=60)
         print(json.dumps({"trial": trial, "result": result.to_dict()}), flush=True)
         assert not result.success

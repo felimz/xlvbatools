@@ -20,20 +20,7 @@ jobs:
       - run: python -m pip install --upgrade --constraint requirements/security-constraints.txt pip setuptools wheel
       - run: python -m pip install --requirement requirements-dev.txt
       - run: ruff check src tests scripts
-      - run: >-
-          mypy --follow-imports=skip
-          src/xlvbatools/project.py
-          src/xlvbatools/execution.py
-          src/xlvbatools/results.py
-          src/xlvbatools/outputs.py
-          src/xlvbatools/workflow.py
-          src/xlvbatools/core/workflow.py
-          src/xlvbatools/analysis/filtering.py
-          src/xlvbatools/vba/differ.py
-          src/xlvbatools/workbook/dumper.py
-          src/xlvbatools/workbook/modifier.py
-          src/xlvbatools/snapshots.py
-          src/xlvbatools/cli
+      - run: mypy src/xlvbatools
 
   offline:
     strategy:

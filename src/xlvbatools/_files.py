@@ -6,6 +6,11 @@ from pathlib import Path
 from typing import Collection
 
 
+def _is_link(path: Path) -> bool:
+    is_junction = getattr(os.path, "isjunction", None)
+    return path.is_symlink() or (is_junction is not None and is_junction(path))
+
+
 def publish_tree(
     staged: Path,
     destination: Path,
@@ -15,14 +20,17 @@ def publish_tree(
     replace_directories: Collection[str] = (),
 ) -> None:
     """Merge staged files. Named component folders are replaced in full."""
+    if _is_link(destination):
+        raise ValueError(f"Cannot publish into a linked destination: {destination}")
     if not destination.exists():
         destination.mkdir(parents=True)
         rollback.callback(destination.rmdir)
+    dest_resolved = destination.resolve()
     names = set(replace_directories) | {child.name for child in staged.iterdir()}
     for name in sorted(names, key=lambda n: (n == "manifest.json", n)):
         incoming = staged / name
-        target = destination / name
-        if target.resolve() != target or target.is_symlink():
+        target = dest_resolved / name
+        if _is_link(target) or target.resolve().parent != dest_resolved:
             raise ValueError(f"Cannot replace a linked destination: {target}")
         if incoming.is_dir() and target.is_dir() and name not in replace_directories:
             publish_tree(incoming, target, previous / name, rollback)

@@ -35,7 +35,7 @@ jobs:
         run: .venv\Scripts\python.exe scripts/test.py excel-smoke
       - name: Full scheduled or manual Excel acceptance
         if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
-        run: .venv\Scripts\python.exe scripts/test.py excel
+        run: .venv\Scripts\python.exe scripts/test.py excel --workers 3
       - name: Optional lifecycle stress
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_stress }}
-        run: .venv\Scripts\python.exe scripts/test.py stress
+        run: .venv\Scripts\python.exe scripts/test.py stress --workers 3

@@ -43,7 +43,10 @@ def get_version_info() -> VersionInfo:
     try:
         distribution = metadata.distribution("xlvbatools")
         distribution_version = distribution.version
-        direct_url_text = distribution.read_text("direct_url.json")
+        try:
+            direct_url_text = distribution.read_text("direct_url.json")
+        except (OSError, UnicodeDecodeError):
+            direct_url_text = None
     except metadata.PackageNotFoundError:
         distribution_version = None
         direct_url_text = None
@@ -54,10 +57,15 @@ def get_version_info() -> VersionInfo:
     if direct_url_text:
         try:
             direct_url = json.loads(direct_url_text)
-            source_url = direct_url.get("url")
-            vcs_info = direct_url.get("vcs_info") or {}
-            commit_id = vcs_info.get("commit_id")
-            requested_revision = vcs_info.get("requested_revision")
+            if isinstance(direct_url, dict):
+                raw_url = direct_url.get("url")
+                source_url = raw_url if isinstance(raw_url, str) else None
+                vcs_info = direct_url.get("vcs_info")
+                if isinstance(vcs_info, dict):
+                    raw_commit = vcs_info.get("commit_id")
+                    raw_rev = vcs_info.get("requested_revision")
+                    commit_id = raw_commit if isinstance(raw_commit, str) else None
+                    requested_revision = raw_rev if isinstance(raw_rev, str) else None
         except (TypeError, ValueError):
             pass
 

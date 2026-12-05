@@ -19,6 +19,7 @@ from xlvbatools.analysis.rules import ALL_RULE_IDS
 LINT_BASELINE_SCHEMA_VERSION = "1.0"
 LINT_SEVERITIES = frozenset({"ERROR", "WARNING", "STYLE"})
 _WHITESPACE_RE = re.compile(r"\s+")
+_LINE_REF_RE = re.compile(r"\bat line \d+\b|\(L\d+\)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -113,12 +114,16 @@ def select_lint_issues(
 
 def lint_issue_fingerprint(issue: VBAIssue) -> str:
     """Return a stable identity that survives line movement and VBA casing changes."""
+    stable_message = _LINE_REF_RE.sub(
+        lambda m: "(L<n>)" if m.group(0).startswith("(") else "at line <n>",
+        _normalize_text(issue.message),
+    )
     identity = {
         "rule_id": issue.rule_id.strip().upper(),
         "severity": issue.severity.strip().upper(),
         "module": _normalize_text(issue.module).replace("\\", "/").casefold(),
         "procedure": _normalize_text(issue.procedure or "").casefold(),
-        "message": _normalize_text(issue.message).casefold(),
+        "message": stable_message.casefold(),
     }
     encoded = json.dumps(
         identity, sort_keys=True, ensure_ascii=False, separators=(",", ":"),

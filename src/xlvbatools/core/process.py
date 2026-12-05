@@ -12,11 +12,52 @@ import time
 import logging
 import ctypes
 from ctypes import wintypes
-from typing import Optional
+from typing import Any, Optional
 
 from xlvbatools._compat import IS_WINDOWS
 
 logger = logging.getLogger(__name__)
+
+_SYNCHRONIZE = 0x00100000
+_PROCESS_TERMINATE = 0x0001
+_WAIT_OBJECT_0 = 0x00000000
+_QS_ALLINPUT = 0x04FF
+
+_REAL_WINDLL = getattr(ctypes, "WinDLL", None)
+
+
+def _configure_kernel32(kernel32):
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
+_kernel32: Any = None
+_user32: Any = None
+
+if IS_WINDOWS:
+    _kernel32 = _configure_kernel32(ctypes.WinDLL("kernel32", use_last_error=True))
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _user32.MsgWaitForMultipleObjects.argtypes = [
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+        wintypes.BOOL,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    _user32.MsgWaitForMultipleObjects.restype = wintypes.DWORD
+
+
+def _get_kernel32():
+    if _kernel32 is not None and getattr(ctypes, "WinDLL", None) is _REAL_WINDLL:
+        return _kernel32
+    return _configure_kernel32(ctypes.WinDLL("kernel32", use_last_error=True))
 
 
 def is_excel_running() -> bool:
@@ -120,6 +161,36 @@ def close_excel_gracefully(target_path: Optional[str] = None) -> bool:
         return False
 
 
+def open_process_sync_handle(pid: int) -> Optional[int]:
+    """Open a SYNCHRONIZE process handle for event-driven exit waiting."""
+    if not IS_WINDOWS or _kernel32 is None:
+        return None
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    handle = _kernel32.OpenProcess(_SYNCHRONIZE, False, pid)
+    return int(handle) if handle else None
+
+
+def close_process_handle(handle: int) -> None:
+    """Close a handle returned by ``open_process_sync_handle``."""
+    if IS_WINDOWS and _kernel32 is not None and handle:
+        _kernel32.CloseHandle(handle)
+
+
+def wait_handle_or_message(handle: int, timeout_ms: int) -> int:
+    """Wait for a process handle to signal OR a thread STA message to arrive.
+
+    Returns 0 when the process exited, 1 when a window message is queued,
+    or 0x102 (WAIT_TIMEOUT) when the slice elapsed.
+    """
+    if not IS_WINDOWS or _user32 is None:
+        return 0x102
+    handles = (wintypes.HANDLE * 1)(wintypes.HANDLE(handle))
+    return int(_user32.MsgWaitForMultipleObjects(
+        1, handles, False, max(0, int(timeout_ms)), _QS_ALLINPUT,
+    ))
+
+
 def is_process_running(pid: int) -> bool:
     """Check an exact PID through a bounded Win32 process handle."""
     if not IS_WINDOWS:
@@ -127,17 +198,9 @@ def is_process_running(pid: int) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    kernel32.WaitForSingleObject.restype = wintypes.DWORD
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-
-    synchronize = 0x00100000
+    kernel32 = _get_kernel32()
     handle = kernel32.OpenProcess(
-        synchronize, False, pid,
+        _SYNCHRONIZE, False, pid,
     )
     if not handle:
         # Access denied proves that a process currently owns the PID even when
@@ -148,7 +211,7 @@ def is_process_running(pid: int) -> bool:
         # ExitProcess sets the exit code before signaling the process object.
         # Only a signaled handle proves termination is complete. An unknown
         # wait result must not certify clean shutdown either.
-        return kernel32.WaitForSingleObject(handle, 0) != 0  # WAIT_OBJECT_0
+        return kernel32.WaitForSingleObject(handle, 0) != _WAIT_OBJECT_0
     finally:
         kernel32.CloseHandle(handle)
 
@@ -160,26 +223,15 @@ def kill_process_by_pid(pid: int) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    kernel32.TerminateProcess.restype = wintypes.BOOL
-    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    kernel32.WaitForSingleObject.restype = wintypes.DWORD
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-
-    process_terminate = 0x0001
-    synchronize = 0x00100000
+    kernel32 = _get_kernel32()
     handle = kernel32.OpenProcess(
-        process_terminate | synchronize, False, pid,
+        _PROCESS_TERMINATE | _SYNCHRONIZE, False, pid,
     )
     if not handle:
         return False
     try:
         if not kernel32.TerminateProcess(handle, 1):
             return False
-        return int(kernel32.WaitForSingleObject(handle, 5000)) == 0
+        return int(kernel32.WaitForSingleObject(handle, 5000)) == _WAIT_OBJECT_0
     finally:
         kernel32.CloseHandle(handle)

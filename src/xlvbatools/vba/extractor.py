@@ -55,19 +55,24 @@ def list_components(workbook_path: str, *, _session=None) -> list[dict]:
         else ExcelSession(wb_path, visible=False, save_on_exit=False)
     )
     with session_context as session:
-        for comp in session.vb_project.VBComponents:
-            type_code = comp.Type
-            type_info = get_type_info(type_code)
-            line_count = comp.CodeModule.CountOfLines if comp.CodeModule else 0
-            components.append({
-                "name": comp.Name,
-                "type_code": type_code,
-                "type_name": type_info["name"],
-                "line_count": line_count,
-            })
-        if "comp" in locals():
-            del comp
-        gc.collect()
+        vb_project = None
+        comp = None
+        try:
+            vb_project = session.vb_project
+            for comp in vb_project.VBComponents:
+                type_code = comp.Type
+                type_info = get_type_info(type_code)
+                line_count = comp.CodeModule.CountOfLines if comp.CodeModule else 0
+                components.append({
+                    "name": comp.Name,
+                    "type_code": type_code,
+                    "type_name": type_info["name"],
+                    "line_count": line_count,
+                })
+        finally:
+            comp = None
+            vb_project = None
+            gc.collect()
 
     return sorted(components, key=lambda c: (c["type_code"], c["name"]))
 
@@ -92,27 +97,27 @@ def extract_component(
         else ExcelSession(wb_path, visible=False, save_on_exit=False)
     )
     with session_context as session:
-        vb_project = session.vb_project
+        vb_project = None
         comp = None
-        for c in vb_project.VBComponents:
-            if c.Name.lower() == component_name.lower():
-                comp = c
-                break
+        c = None
+        try:
+            vb_project = session.vb_project
+            for c in vb_project.VBComponents:
+                if c.Name.lower() == component_name.lower():
+                    comp = c
+                    break
 
-        if comp is None:
-            if "c" in locals():
-                del c
-            del vb_project
-            return None
+            if comp is None:
+                return None
 
-        with _staged_export(out_dir) as staged:
-            info = _extract_single(comp, str(staged))
-        if "c" in locals():
-            del c
-        del comp
-        del vb_project
-        gc.collect()
-        return info.to_dict()
+            with _staged_export(out_dir) as staged:
+                info = _extract_single(comp, str(staged))
+            return info.to_dict()
+        finally:
+            c = None
+            comp = None
+            vb_project = None
+            gc.collect()
 
 
 def extract_all(
@@ -136,7 +141,8 @@ def extract_all(
     wb_path = os.path.abspath(workbook_path)
     out_dir = os.path.abspath(output_dir)
 
-    with _staged_export(out_dir) as staged:
+    component_dirs = ("modules", "classes", "sheets", "forms", "designers", "other")
+    with _staged_export(out_dir, replace_directories=component_dirs) as staged:
         # Create output directories
         for subdir in ("modules", "classes", "sheets"):
             os.makedirs(os.path.join(staged, subdir), exist_ok=True)
@@ -148,17 +154,19 @@ def extract_all(
             else ExcelSession(wb_path, visible=False, save_on_exit=False)
         )
         with session_context as session:
-            vb_project = session.vb_project
-
-            for comp in vb_project.VBComponents:
-                components.append(_extract_single(comp, str(staged)))
-            if "comp" in locals():
-                del comp
-            del vb_project
-            # Release VBE enumerators and component proxies while Excel is still
-            # alive; deferring their finalizers until after targeted process exit
-            # produces noisy RPC_SERVER_UNAVAILABLE fatal-exception reports.
-            gc.collect()
+            vb_project = None
+            comp = None
+            try:
+                vb_project = session.vb_project
+                for comp in vb_project.VBComponents:
+                    components.append(_extract_single(comp, str(staged)))
+            finally:
+                comp = None
+                vb_project = None
+                # Release VBE enumerators and component proxies while Excel is still
+                # alive; deferring their finalizers until after targeted process exit
+                # produces noisy RPC_SERVER_UNAVAILABLE fatal-exception reports.
+                gc.collect()
 
         # Build and save manifest
         manifest = Manifest(
@@ -174,7 +182,7 @@ def extract_all(
 
 
 @contextmanager
-def _staged_export(output_dir: str):
+def _staged_export(output_dir: str, *, replace_directories: tuple[str, ...] = ()):
     target = Path(output_dir).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
@@ -182,7 +190,13 @@ def _staged_export(output_dir: str):
         staged.mkdir()
         yield staged
         with ExitStack() as rollback:
-            publish_tree(staged, target, Path(temporary) / "previous", rollback)
+            publish_tree(
+                staged,
+                target,
+                Path(temporary) / "previous",
+                rollback,
+                replace_directories=replace_directories,
+            )
             rollback.pop_all()
 
 

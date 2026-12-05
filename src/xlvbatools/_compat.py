@@ -8,16 +8,19 @@ PlatformError with a clear message.
 """
 
 import sys
+from typing import Any
+
+from xlvbatools.errors import XlvbaError
 
 IS_WINDOWS = sys.platform == "win32"
 
 
-class PlatformError(RuntimeError):
+class PlatformError(XlvbaError):
     """Raised when a COM-dependent operation is called on a non-Windows platform."""
     pass
 
 
-def require_windows(operation: str = "This operation"):
+def require_windows(operation: str = "This operation") -> None:
     """Raise PlatformError if not on Windows."""
     if not IS_WINDOWS:
         raise PlatformError(
@@ -26,14 +29,14 @@ def require_windows(operation: str = "This operation"):
         )
 
 
-def import_win32com():
+def import_win32com() -> Any:
     """Import and return win32com.client, or raise PlatformError."""
     require_windows("Excel COM automation")
     import win32com.client
     return win32com.client
 
 
-def import_win32process():
+def import_win32process() -> Any:
     """Import and return win32process, or raise PlatformError."""
     require_windows("Excel process management")
     import win32process

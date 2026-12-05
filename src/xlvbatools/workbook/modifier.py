@@ -12,6 +12,7 @@ Usage:
     modify_cell("workbook.xlsm", sheet="Sheet1", cell="B2", formula="=A1*2")
 """
 
+import gc
 import logging
 import os
 from contextlib import nullcontext
@@ -130,9 +131,9 @@ def modify_cell(
         else ExcelSession(wb_path, visible=False, save_on_exit=True)
     )
     with session_context as session:
-        excel, wb = session.excel, session.wb
-
+        excel = wb = ws = target_cell = None
         try:
+            excel, wb = session.excel, session.wb
             # Named range deletion
             if name and delete_name:
                 try:
@@ -154,7 +155,6 @@ def modify_cell(
                     success = False
 
             # Cell modification
-            target_cell = None
             if cell:
                 try:
                     ws = wb.Worksheets(sheet)
@@ -186,6 +186,11 @@ def modify_cell(
             logger.error(f"Excel COM error: {e}")
             errors.append(f"Excel COM error: {e}")
             success = False
+        finally:
+            if not success and _session is None:
+                session.save_on_exit = False
+            target_cell = ws = wb = excel = None
+            gc.collect()
 
     if not success and _raise_on_error:
         raise RuntimeError("; ".join(errors) or "Workbook modification failed")

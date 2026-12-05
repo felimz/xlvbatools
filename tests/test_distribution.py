@@ -1,6 +1,7 @@
 """Installed-wheel contract test in a clean consumer environment."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,7 +10,7 @@ import pytest
 
 
 @pytest.mark.distribution
-def test_built_wheel_exposes_public_wrapper_api(tmp_path):
+def test_built_wheel_exposes_public_wrapper_api(request, tmp_path):
     from xlvbatools import __version__
 
     project_root = Path(__file__).resolve().parents[1]
@@ -19,17 +20,21 @@ def test_built_wheel_exposes_public_wrapper_api(tmp_path):
     wheel_dir.mkdir()
     outside.mkdir()
 
-    built = subprocess.run(
-        [
-            sys.executable, "-m", "pip", "wheel", str(project_root),
-            "--no-deps", "--wheel-dir", str(wheel_dir),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert built.returncode == 0, built.stdout + built.stderr
-    wheel = next(wheel_dir.glob("xlvbatools-*.whl"))
+    prebuilt = request.config.getoption("--wheel-path") or os.environ.get("XLVBA_WHEEL_PATH")
+    if prebuilt and Path(prebuilt).is_file():
+        wheel = Path(prebuilt).resolve()
+    else:
+        built = subprocess.run(
+            [
+                sys.executable, "-m", "pip", "wheel", str(project_root),
+                "--no-deps", "--wheel-dir", str(wheel_dir),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert built.returncode == 0, built.stdout + built.stderr
+        wheel = next(wheel_dir.glob("xlvbatools-*.whl"))
     assert wheel.name.startswith(f"xlvbatools-{__version__}-")
 
     created = subprocess.run(

@@ -206,7 +206,7 @@ def lint_project_modules(
             )
         )
 
-    disabled = set(disabled_rules or ())
+    disabled = {rule.strip().upper() for rule in (disabled_rules or ())}
     if "DP001" not in disabled:
         for previous, duplicate in index.duplicate_public_procedures():
             issues.append(
@@ -215,6 +215,7 @@ def lint_project_modules(
                     severity="WARNING",
                     module=duplicate.module_path,
                     line_num=duplicate.line_num,
+                    procedure=duplicate.name,
                     message=(
                         f"Duplicate public procedure '{duplicate.name}' found in both "
                         f"'{duplicate.module_path}' and '{previous.module_path}' "

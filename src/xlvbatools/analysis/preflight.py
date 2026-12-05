@@ -7,6 +7,7 @@ This is an internal backend. Public callers use ``Project.lint_source`` or
 ``Project.lint_workbook``.
 """
 
+import gc
 import logging
 import os
 from typing import List
@@ -84,9 +85,10 @@ def lint_files(
             )
 
     modules.sort(key=lambda module: module.rel_path.casefold())
-    all_issues, _ = lint_project_modules(modules, disabled_rules)
+    disabled = {rule.strip().upper() for rule in (disabled_rules or ())}
+    all_issues, _ = lint_project_modules(modules, sorted(disabled) if disabled_rules is not None else None)
 
-    if not is_single_file and "DC003" not in (disabled_rules or ()):
+    if not is_single_file and "DC003" not in disabled:
         all_issues.extend(_unused_procedures(modules))
 
     all_issues.sort(key=lambda i: (i.module, i.line_num))
@@ -147,7 +149,8 @@ def lint_workbook(
     all_issues = []
 
     from contextlib import nullcontext
-    compile_test = compile_test and "CT001" not in (disabled_rules or ())
+    disabled = {rule.strip().upper() for rule in (disabled_rules or ())}
+    compile_test = compile_test and "CT001" not in disabled
     session_context = (
         nullcontext(_session) if _session is not None
         else ExcelSession(
@@ -162,48 +165,69 @@ def lint_workbook(
         # Acquire every component first.  Name resolution is project-scoped, so
         # rules must not run while the COM collection is still being streamed.
         modules = []
-        for comp in session.vb_project.VBComponents:
-            name = comp.Name
-            type_info = get_type_info(comp.Type)
+        vb_project = None
+        comp = None
+        cm = None
+        try:
+            vb_project = session.vb_project
+            for comp in vb_project.VBComponents:
+                name = comp.Name
+                type_info = get_type_info(comp.Type)
 
-            cm = comp.CodeModule
-            if cm.CountOfLines == 0:
-                continue
-
-            code = cm.Lines(1, cm.CountOfLines)
-            lines = code.split("\r\n") if "\r\n" in code else code.split("\n")
-            rel_path = f"{type_info['dir']}/{name}{type_info['ext']}"
-            modules.append(
-                VBAModuleSource.create(
-                    name=name,
-                    rel_path=rel_path,
-                    module_kind=type_info["name"],
-                    lines=lines,
+                cm = comp.CodeModule
+                if cm.CountOfLines == 0:
+                    lines: list[str] = []
+                else:
+                    code = cm.Lines(1, cm.CountOfLines)
+                    lines = code.split("\r\n") if "\r\n" in code else code.split("\n")
+                rel_path = f"{type_info['dir']}/{name}{type_info['ext']}"
+                modules.append(
+                    VBAModuleSource.create(
+                        name=name,
+                        rel_path=rel_path,
+                        module_kind=type_info["name"],
+                        lines=lines,
+                    )
                 )
-            )
-        if "comp" in locals():
-            del comp
-        if "cm" in locals():
-            del cm
+        finally:
+            cm = None
+            comp = None
+            vb_project = None
+            gc.collect()
 
         modules.sort(key=lambda module: module.rel_path.casefold())
-        project_issues, _ = lint_project_modules(modules, disabled_rules)
+        project_issues, _ = lint_project_modules(
+            modules, sorted(disabled) if disabled_rules is not None else None,
+        )
         all_issues.extend(project_issues)
 
         # Optional compile test
         if compile_test:
             result = session.compile_test()
             if not result["success"]:
-                for err in result["errors"]:
+                raw_errors = result.get("errors") or []
+                if not raw_errors:
                     all_issues.append(VBAIssue(
                         rule_id="CT001",
                         severity="ERROR",
-                        module=result.get("error_module", "unknown"),
+                        module=result.get("error_module") or "unknown",
                         line_num=result.get("error_line", 0),
-                        message=f"Compile error: {err.get('message', err.get('text', str(err)))}",
+                        message="Compile error: VBE compile check failed without detailed errors",
+                    ))
+                for err in raw_errors:
+                    if isinstance(err, dict):
+                        detail = err.get("message", err.get("text", str(err)))
+                    else:
+                        detail = str(err)
+                    all_issues.append(VBAIssue(
+                        rule_id="CT001",
+                        severity="ERROR",
+                        module=result.get("error_module") or "unknown",
+                        line_num=result.get("error_line", 0),
+                        message=f"Compile error: {detail}",
                     ))
 
-        if "DC003" not in (disabled_rules or ()):
+        if "DC003" not in disabled:
             all_issues.extend(_unused_procedures(modules))
 
     all_issues.sort(key=lambda i: (i.module, i.line_num))
@@ -217,15 +241,17 @@ def print_report(issues: List[VBAIssue]) -> str:
 
     errors = [i for i in issues if i.severity == "ERROR"]
     warnings = [i for i in issues if i.severity == "WARNING"]
+    styles = [i for i in issues if i.severity == "STYLE"]
 
     lines = []
     for issue in issues:
         lines.append(str(issue))
 
+    style_suffix = f", {len(styles)} style" if styles else ""
     if errors:
-        lines.append(f"\nFAIL: {len(errors)} errors, {len(warnings)} warnings")
+        lines.append(f"\nFAIL: {len(errors)} errors, {len(warnings)} warnings{style_suffix}")
     else:
-        lines.append(f"\nPASS: {len(warnings)} warnings")
+        lines.append(f"\nPASS: {len(warnings)} warnings{style_suffix}")
 
     return "\n".join(lines)
 
@@ -239,7 +265,7 @@ def _read_file_lines(filepath: str) -> list[str]:
 def _code_lines_for_lint(filepath: str, lines: list[str]) -> list[str]:
     """Blank exported class/form designer metadata without shifting line numbers."""
     extension = os.path.splitext(filepath)[1].lower()
-    if extension not in (".cls", ".frm"):
+    if extension not in (".cls", ".frm", ".dsr"):
         return lines
 
     count = designer_preamble_length(lines)

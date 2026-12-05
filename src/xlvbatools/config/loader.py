@@ -70,6 +70,31 @@ def find_config(start_dir: str | None = None) -> str | None:
     return None
 
 
+_ALLOWED_ROOT_KEYS = frozenset({"xlvbatools"})
+_ALLOWED_SECTION_KEYS = frozenset({
+    "workbook", "vba_source", "snapshots_dir", "log_dir", "log_name",
+    "snapshots", "backups", "lint",
+})
+_ALLOWED_SNAPSHOT_KEYS = frozenset({"rolling_limit"})
+_ALLOWED_BACKUP_KEYS = frozenset({"limit"})
+_ALLOWED_LINT_KEYS = frozenset({"protected_sheets", "disabled_rules"})
+
+
+def _reject_unknown_keys(
+    table_data: dict,
+    allowed: frozenset[str],
+    *,
+    section_name: str,
+    config_path: str,
+) -> None:
+    unknown = sorted(set(table_data) - allowed)
+    if unknown:
+        raise ConfigurationError(
+            f"Unknown configuration key(s) in {section_name} of {config_path}: "
+            + ", ".join(unknown)
+        )
+
+
 def _parse_toml(config_path: str) -> XlvbaConfig:
     """Parse a TOML file into an XlvbaConfig."""
     try:
@@ -77,6 +102,10 @@ def _parse_toml(config_path: str) -> XlvbaConfig:
             data = tomllib.load(f)
     except tomllib.TOMLDecodeError as error:
         raise ConfigurationError(f"Invalid TOML in {config_path}: {error}") from error
+    except OSError as error:
+        raise ConfigurationError(f"Could not read configuration file {config_path}: {error}") from error
+
+    _reject_unknown_keys(data, _ALLOWED_ROOT_KEYS, section_name="root", config_path=config_path)
 
     def table(parent, key):
         value = parent.get(key, {})
@@ -85,11 +114,15 @@ def _parse_toml(config_path: str) -> XlvbaConfig:
         return value
 
     section = table(data, "xlvbatools")
+    _reject_unknown_keys(section, _ALLOWED_SECTION_KEYS, section_name="[xlvbatools]", config_path=config_path)
 
     # Build nested configs
     snap_data = table(section, "snapshots")
+    _reject_unknown_keys(snap_data, _ALLOWED_SNAPSHOT_KEYS, section_name="[xlvbatools.snapshots]", config_path=config_path)
     backup_data = table(section, "backups")
+    _reject_unknown_keys(backup_data, _ALLOWED_BACKUP_KEYS, section_name="[xlvbatools.backups]", config_path=config_path)
     lint_data = table(section, "lint")
+    _reject_unknown_keys(lint_data, _ALLOWED_LINT_KEYS, section_name="[xlvbatools.lint]", config_path=config_path)
 
     cfg = XlvbaConfig(
         workbook=section.get("workbook", "workbook.xlsm"),

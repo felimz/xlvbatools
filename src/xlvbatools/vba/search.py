@@ -17,6 +17,8 @@ import re
 from dataclasses import dataclass
 from typing import List
 
+from xlvbatools.vba._io import read_vba_lines
+
 logger = logging.getLogger(__name__)
 
 
@@ -40,7 +42,7 @@ def search_vba(
     regex: bool = False,
     case_sensitive: bool = False,
     context_lines: int = 0,
-    extensions: tuple = (".bas", ".cls"),
+    extensions: tuple = (".bas", ".cls", ".frm", ".dsr"),
 ) -> List[SearchMatch]:
     """
     Search VBA source files for a pattern.
@@ -78,19 +80,20 @@ def search_vba(
         # Escape literal pattern for use with re.search
         compiled = re.compile(re.escape(pattern), flags)
 
+    lowered_exts = tuple(ext.casefold() for ext in extensions)
     matches = []
 
-    for root, _, files in os.walk(src_dir):
+    for root, dirs, files in os.walk(src_dir):
+        dirs.sort()
         for fname in sorted(files):
-            if not fname.casefold().endswith(extensions):
+            if not fname.casefold().endswith(lowered_exts):
                 continue
 
             filepath = os.path.join(root, fname)
             rel_path = os.path.relpath(filepath, src_dir)
             module_name = os.path.splitext(fname)[0]
 
-            from xlvbatools.vba._io import read_vba_lines as _read_lines
-            lines = _read_lines(filepath)
+            lines = read_vba_lines(filepath)
 
             for i, line in enumerate(lines, start=1):
                 if compiled.search(line):
@@ -133,7 +136,7 @@ def search_vba_summary(
     """
     matches = search_vba(source_dir, pattern, **kwargs)
 
-    file_counts = {}
+    file_counts: dict[str, int] = {}
     for m in matches:
         file_counts[m.file] = file_counts.get(m.file, 0) + 1
 

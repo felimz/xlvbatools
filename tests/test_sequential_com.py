@@ -9,10 +9,15 @@ import textwrap
 import pytest
 
 
+def _stress_profile() -> str:
+    profile = os.environ.get("XLVBA_STRESS_PROFILE", "soak").strip().lower()
+    return profile if profile in {"soak", "release"} else "soak"
+
+
 @pytest.mark.excel
 @pytest.mark.stress
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
-def test_session_com_cases_finish_in_one_interpreter():
+def test_session_com_cases_finish_in_one_interpreter(_workbook_template_dir):
     project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     # Do not use PIPE here. If the child interpreter crashes while an Excel
     # process is still alive, Excel can retain an inherited pipe handle and
@@ -29,6 +34,8 @@ def test_session_com_cases_finish_in_one_interpreter():
                 "tests/test_session.py",
                 "-m",
                 "excel",
+                "--xlvba-fixture-dir",
+                str(_workbook_template_dir),
                 "-q",
             ],
             cwd=project_root,
@@ -50,6 +57,7 @@ def test_session_com_cases_finish_in_one_interpreter():
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
 def test_repeated_formula_formatting_and_macro_sessions(runtime_error_workbook):
     """Repeated rich COM reads and macros survive GC in one interpreter."""
+    iterations = 3 if _stress_profile() == "release" else 5
     code = textwrap.dedent(
         """
         import gc
@@ -60,7 +68,7 @@ def test_repeated_formula_formatting_and_macro_sessions(runtime_error_workbook):
         from xlvbatools.core.session import ExcelSession
 
         results = []
-        for iteration in range(5):
+        for iteration in range(int(sys.argv[2])):
             sheet = None
             cell = None
             interior = None
@@ -128,6 +136,7 @@ def test_repeated_formula_formatting_and_macro_sessions(runtime_error_workbook):
                 "-c",
                 code,
                 runtime_error_workbook,
+                str(iterations),
             ],
             stdout=output,
             stderr=subprocess.STDOUT,
@@ -138,7 +147,7 @@ def test_repeated_formula_formatting_and_macro_sessions(runtime_error_workbook):
 
     assert completed.returncode == 0, combined
     assert "SEQUENTIAL_RESULT=" in combined, combined
-    assert combined.count('"iteration":') == 5, combined
+    assert combined.count('"iteration":') == iterations, combined
     for signature in (
         "Windows fatal exception", "0x800706ba", "0x80010108",
         "RPC server is unavailable", "CoInitialize has not been called",
@@ -151,6 +160,7 @@ def test_repeated_formula_formatting_and_macro_sessions(runtime_error_workbook):
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
 def test_fifty_project_runs_retain_progress_and_cleanup(runtime_error_workbook):
     """Stress the public executor repeatedly in one long-lived interpreter."""
+    iterations = 10 if _stress_profile() == "release" else 50
     code = textwrap.dedent(
         """
         import json
@@ -160,7 +170,8 @@ def test_fifty_project_runs_retain_progress_and_cleanup(runtime_error_workbook):
         from xlvbatools.core.process import is_process_running
 
         project = Project.open(sys.argv[1])
-        for iteration in range(50):
+        iterations = int(sys.argv[2])
+        for iteration in range(iterations):
             result = project.run("CompleteNormally", timeout=60, save=False)
             payload = result.to_dict()
             print("PROJECT_RUN_PROGRESS=" + json.dumps({
@@ -179,7 +190,7 @@ def test_fifty_project_runs_retain_progress_and_cleanup(runtime_error_workbook):
             result.require_success()
             cleanup = result.require_clean_shutdown()
             assert not is_process_running(cleanup.pid), payload
-        print("PROJECT_RUN_STRESS_COMPLETE=50", flush=True)
+        print(f"PROJECT_RUN_STRESS_COMPLETE={iterations}", flush=True)
         """
     )
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output:
@@ -191,6 +202,7 @@ def test_fifty_project_runs_retain_progress_and_cleanup(runtime_error_workbook):
                 "-c",
                 code,
                 runtime_error_workbook,
+                str(iterations),
             ],
             stdout=output,
             stderr=subprocess.STDOUT,
@@ -201,8 +213,8 @@ def test_fifty_project_runs_retain_progress_and_cleanup(runtime_error_workbook):
 
     assert completed.returncode == 0, combined
     print(combined)  # Preserve per-iteration timings when pytest capture is disabled.
-    assert "PROJECT_RUN_STRESS_COMPLETE=50" in combined, combined
-    assert combined.count("PROJECT_RUN_PROGRESS=") == 50, combined
+    assert f"PROJECT_RUN_STRESS_COMPLETE={iterations}" in combined, combined
+    assert combined.count("PROJECT_RUN_PROGRESS=") == iterations, combined
     for signature in (
         "Windows fatal exception", "0x800706ba", "0x80010108",
         "RPC server is unavailable", "CoInitialize has not been called",
@@ -220,8 +232,9 @@ def test_repeated_valid_and_invalid_compile_runs_clean_up_owned_processes(
     from xlvbatools import Project
     from xlvbatools.core.process import is_process_running
 
+    pairs = 2 if _stress_profile() == "release" else 3
     observed_pids = []
-    for _ in range(3):
+    for _ in range(pairs):
         # This test follows the 50-run lifecycle stress case in the complete
         # gate. Its purpose is compile correctness and cleanup, not a 90-second
         # desktop-startup latency SLA under accumulated system load.
@@ -252,4 +265,4 @@ def test_repeated_valid_and_invalid_compile_runs_clean_up_owned_processes(
         assert not is_process_running(invalid_cleanup.pid), invalid.to_dict()
         observed_pids.append(invalid_cleanup.pid)
 
-    assert len(set(observed_pids)) == 6
+    assert len(set(observed_pids)) == pairs * 2

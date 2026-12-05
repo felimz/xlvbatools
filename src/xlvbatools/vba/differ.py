@@ -14,8 +14,10 @@ Usage:
 """
 
 import difflib
+import gc
 import logging
 import os
+import re
 from contextlib import nullcontext
 
 from xlvbatools.core.session import ExcelSession
@@ -25,6 +27,17 @@ logger = logging.getLogger(__name__)
 
 
 COMPARISON_MODES = frozenset({"vba", "text"})
+_DATE_LITERAL_RE = re.compile(
+    r"#\s*(?:"
+    r"\d{1,4}[-/]\d{1,2}(?:[-/]\d{1,4})?(?:\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AaPp][Mm])?)?"
+    r"|\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AaPp][Mm])?"
+    r"|[A-Za-z]+\s+\d{1,2},?\s+\d{2,4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AaPp][Mm])?)?"
+    r")\s*#"
+)
+_NUMBER_LITERAL_RE = re.compile(
+    r"(?:&[Hh][0-9A-Fa-f]+|&[Oo][0-7]+|(?:\d+\.\d*|\.\d+|\d+)(?:[EeDd][+-]?\d+)?)[%&@!#^]?"
+)
+_TWO_CHAR_OPERATORS = frozenset({"<=", ">=", "<>", ":="})
 
 
 def diff_all(
@@ -51,46 +64,54 @@ def diff_all(
         else ExcelSession(wb_path, visible=False, save_on_exit=False)
     )
     with session_context as session:
-        vb_project = session.vb_project
+        vb_project = None
+        comp = None
+        try:
+            vb_project = session.vb_project
 
-        # Build lookup of source files
-        source_files = _scan_source_files(src_dir)
+            # Build lookup of source files
+            source_files = _scan_source_files(src_dir)
 
-        # Compare each workbook component against source
-        wb_names = set()
-        for comp in vb_project.VBComponents:
-            name = comp.Name
-            wb_names.add(name.lower())
+            # Compare each workbook component against source
+            wb_names = set()
+            for comp in vb_project.VBComponents:
+                name = comp.Name
+                wb_names.add(name.lower())
 
-            wb_lines = _get_component_code(comp)
-            src_path = source_files.get(name.lower())
+                wb_lines = _get_component_code(comp)
+                entry = source_files.get(name.lower())
+                src_path = entry[1] if entry is not None else None
 
-            if src_path is None:
-                results.append({
-                    "name": name,
-                    "status": "missing_source",
-                    "comparison": comparison,
-                    "lines_added": 0,
-                    "lines_removed": 0,
-                })
-                continue
+                if src_path is None:
+                    results.append({
+                        "name": name,
+                        "status": "missing_source",
+                        "comparison": comparison,
+                        "lines_added": 0,
+                        "lines_removed": 0,
+                    })
+                    continue
 
-            src_lines = _read_source_file(src_path, comp.Type)
-            result = _compare(
-                name, wb_lines, src_lines, src_path, comparison=comparison,
-            )
-            results.append(result)
+                src_lines = _read_source_file(src_path, comp.Type)
+                result = _compare(
+                    name, wb_lines, src_lines, src_path, comparison=comparison,
+                )
+                results.append(result)
 
-        # Check for source files not in workbook
-        for src_name, src_path in source_files.items():
-            if src_name not in wb_names:
-                results.append({
-                    "name": src_name,
-                    "status": "missing_workbook",
-                    "comparison": comparison,
-                    "lines_added": 0,
-                    "lines_removed": 0,
-                })
+            # Check for source files not in workbook
+            for src_key, (orig_name, _src_path) in source_files.items():
+                if src_key not in wb_names:
+                    results.append({
+                        "name": orig_name,
+                        "status": "missing_workbook",
+                        "comparison": comparison,
+                        "lines_added": 0,
+                        "lines_removed": 0,
+                    })
+        finally:
+            comp = None
+            vb_project = None
+            gc.collect()
 
     return sorted(results, key=lambda r: r["name"].lower())
 
@@ -117,44 +138,53 @@ def diff_component(
         else ExcelSession(wb_path, visible=False, save_on_exit=False)
     )
     with session_context as session:
-        vb_project = session.vb_project
-
-        # Find in workbook
+        vb_project = None
         comp = None
-        for c in vb_project.VBComponents:
-            if c.Name.lower() == component_name.lower():
-                comp = c
-                break
+        c = None
+        try:
+            vb_project = session.vb_project
 
-        source_files = _scan_source_files(src_dir)
-        src_path = source_files.get(component_name.lower())
-        if comp is None:
+            # Find in workbook
+            for c in vb_project.VBComponents:
+                if c.Name.lower() == component_name.lower():
+                    comp = c
+                    break
+
+            source_files = _scan_source_files(src_dir)
+            entry = source_files.get(component_name.lower())
+            src_path = entry[1] if entry is not None else None
+            if comp is None:
+                if src_path is None:
+                    return None
+                return {
+                    "name": component_name, "status": "missing_workbook", "comparison": comparison,
+                    "lines_added": 0, "lines_removed": 0,
+                }
+
+            wb_lines = _get_component_code(comp)
+
             if src_path is None:
-                return None
-            return {
-                "name": component_name, "status": "missing_workbook", "comparison": comparison,
-                "lines_added": 0, "lines_removed": 0,
-            }
+                return {
+                    "name": component_name,
+                    "status": "missing_source",
+                    "comparison": comparison,
+                    "lines_added": 0,
+                    "lines_removed": 0,
+                }
 
-        wb_lines = _get_component_code(comp)
-
-        if src_path is None:
-            return {
-                "name": component_name,
-                "status": "missing_source",
-                "comparison": comparison,
-                "lines_added": 0,
-                "lines_removed": 0,
-            }
-
-        src_lines = _read_source_file(src_path, comp.Type)
-        return _compare(
-            component_name,
-            wb_lines,
-            src_lines,
-            src_path,
-            comparison=comparison,
-        )
+            src_lines = _read_source_file(src_path, comp.Type)
+            return _compare(
+                component_name,
+                wb_lines,
+                src_lines,
+                src_path,
+                comparison=comparison,
+            )
+        finally:
+            c = None
+            comp = None
+            vb_project = None
+            gc.collect()
 
 
 def _compare(
@@ -262,12 +292,13 @@ def _normalize_vba_line(line: str) -> tuple[tuple[str, str], ...]:
             statement_start = False
             continue
 
-        if char == "#" and "#" in line[index + 1:]:
-            token_start = index
-            index = line.index("#", index + 1) + 1
-            normalized.append(("date", line[token_start:index]))
-            statement_start = False
-            continue
+        if char == "#" and not statement_start:
+            date_match = _DATE_LITERAL_RE.match(line, index)
+            if date_match is not None:
+                normalized.append(("date", date_match.group(0)))
+                index = date_match.end()
+                statement_start = False
+                continue
 
         if char.isspace():
             index += 1
@@ -288,13 +319,30 @@ def _normalize_vba_line(line: str) -> tuple[tuple[str, str], ...]:
             statement_start = False
             continue
 
-        if char.isdigit() and statement_start:
-            token_start = index
-            while index < len(line) and line[index].isdigit():
-                index += 1
-            normalized.append(("number", line[token_start:index]))
-            # A leading numeric label leaves the statement body at its start.
-            statement_start = index < len(line) and line[index].isspace()
+        if char.isdigit() or (
+            char == "." and index + 1 < len(line) and line[index + 1].isdigit()
+        ) or (
+            char == "&"
+            and index + 2 < len(line)
+            and line[index + 1] in "HhOo"
+        ):
+            num_match = _NUMBER_LITERAL_RE.match(line, index)
+            if num_match is not None:
+                token = num_match.group(0)
+                normalized.append(("number", token.casefold()))
+                index = num_match.end()
+                if statement_start and token.isdigit():
+                    # A leading numeric label leaves the statement body at its start.
+                    statement_start = index < len(line) and line[index].isspace()
+                else:
+                    statement_start = False
+                continue
+
+        two_char = line[index:index + 2]
+        if two_char in _TWO_CHAR_OPERATORS:
+            normalized.append(("operator", two_char))
+            index += 2
+            statement_start = False
             continue
 
         normalized.append(("punctuation", char))
@@ -329,15 +377,22 @@ def _comparison_lines(lines: list[str]) -> list[str]:
     return lines[start:]
 
 
-def _scan_source_files(source_dir: str) -> dict[str, str]:
-    """Build a lowercase name -> filepath mapping from the source directory."""
-    files = {}
+def _scan_source_files(source_dir: str) -> dict[str, tuple[str, str]]:
+    """Build a lowercase name -> (original_name, filepath) mapping from the source directory."""
+    files: dict[str, tuple[str, str]] = {}
     for info in VB_COMP_TYPES.values():
         dir_path = os.path.join(source_dir, info["dir"])
         if not os.path.isdir(dir_path):
             continue
-        for fname in os.listdir(dir_path):
+        for fname in sorted(os.listdir(dir_path)):
             if fname.casefold().endswith(info["ext"]):
                 name = os.path.splitext(fname)[0]
-                files[name.lower()] = os.path.join(dir_path, fname)
+                key = name.lower()
+                filepath = os.path.join(dir_path, fname)
+                if key in files:
+                    logger.warning(
+                        "Duplicate VBA component stem %r in source directory: %s and %s",
+                        name, files[key][1], filepath,
+                    )
+                files[key] = (name, filepath)
     return files

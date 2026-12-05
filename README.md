@@ -11,7 +11,7 @@ caller.
 ## Install
 
 ```powershell
-python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.5.3/xlvbatools-1.5.3-py3-none-any.whl
+python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.5.4/xlvbatools-1.5.4-py3-none-any.whl
 ```
 
 Python 3.11 through 3.15 are supported. On Windows, use
@@ -19,8 +19,12 @@ Python 3.11 through 3.15 are supported. On Windows, use
 operations require desktop Excel on Windows. Source linting and source-code
 utilities do not require Excel.
 
-Version 1.5.1 improves Excel shutdown after a failed workbook open and
-reports how long Excel takes to exit after the worker calls Quit. Version
+Version 1.5.4 fixes VBA extract/inject, watchdog dialog capture, hidden-sheet
+inspection, static analysis, snapshot archive safety, and CLI/config edge cases,
+adds event-driven shutdown and worker waits, expands `mypy` to the full package,
+and introduces parallel live Excel lanes and `scripts/qualify.py`.
+Version 1.5.1 improved Excel shutdown after a failed workbook open and
+reported how long Excel takes to exit after the worker calls Quit. Version
 1.5.0 added binary UserForm transfer and exposed supported VBA Function
 values in `result.data.details["return_value"]`.
 Projects with a lint baseline should review findings after upgrading because
@@ -235,21 +239,10 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install --upgrade --constraint requirements/security-constraints.txt pip setuptools wheel
 .venv\Scripts\python.exe -m pip install --requirement requirements-dev.txt
 .venv\Scripts\ruff.exe check src tests scripts
-.venv\Scripts\mypy.exe --follow-imports=skip `
-  src/xlvbatools/project.py `
-  src/xlvbatools/execution.py `
-  src/xlvbatools/results.py `
-  src/xlvbatools/outputs.py `
-  src/xlvbatools/workflow.py `
-  src/xlvbatools/core/workflow.py `
-  src/xlvbatools/analysis/filtering.py `
-  src/xlvbatools/vba/differ.py `
-  src/xlvbatools/workbook/dumper.py `
-  src/xlvbatools/workbook/modifier.py `
-  src/xlvbatools/snapshots.py `
-  src/xlvbatools/cli
+.venv\Scripts\mypy.exe src/xlvbatools
 .venv\Scripts\python.exe -m pytest
 .venv\Scripts\python.exe scripts/test.py excel-smoke
+.venv\Scripts\python.exe scripts/test.py excel --workers 3
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and

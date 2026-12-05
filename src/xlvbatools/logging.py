@@ -61,6 +61,8 @@ def setup_logging(
     str
         Absolute path to the log file.
     """
+    if not log_name or "/" in log_name or "\\" in log_name or log_name in {".", ".."}:
+        raise ValueError(f"Invalid log_name: {log_name!r}")
     if log_dir is None:
         log_dir = os.path.join(os.getcwd(), "logs")
     os.makedirs(log_dir, exist_ok=True)
@@ -72,23 +74,26 @@ def setup_logging(
     console_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
     console_handler.setFormatter(PathNormalizingFormatter(CONSOLE_FORMAT))
 
-    # Rotating File handler (always DEBUG, max 1MB, 3 backups)
-    file_handler = RotatingFileHandler(
-        log_filepath, maxBytes=1024 * 1024, backupCount=3, encoding="utf-8"
-    )
-    file_handler.setLevel(logging.DEBUG)
-    file_handler.setFormatter(
-        PathNormalizingFormatter(FILE_FORMAT, datefmt=FILE_DATE_FORMAT)
-    )
     package_logger = logging.getLogger("xlvbatools")
     with _setup_lock:
         for handler in _owned_handlers:
             package_logger.removeHandler(handler)
             handler.close()
+        _owned_handlers.clear()
+
+        # Rotating File handler (always DEBUG, max 1MB, 3 backups)
+        file_handler = RotatingFileHandler(
+            log_filepath, maxBytes=1024 * 1024, backupCount=3, encoding="utf-8"
+        )
+        file_handler.setLevel(logging.DEBUG)
+        file_handler.setFormatter(
+            PathNormalizingFormatter(FILE_FORMAT, datefmt=FILE_DATE_FORMAT)
+        )
         _owned_handlers[:] = [console_handler, file_handler]
         for handler in _owned_handlers:
             package_logger.addHandler(handler)
         package_logger.setLevel(logging.DEBUG)
+        package_logger.propagate = False
 
     # Log the session start
     logger = package_logger.getChild(tool_name)
@@ -101,9 +106,11 @@ def setup_logging(
     return log_filepath
 
 
-def get_latest_log(log_dir: str | None = None) -> str | None:
+def get_latest_log(log_dir: str | None = None, log_name: str = "xlvbatools") -> str | None:
     """Return the path to the main log file, or None."""
+    if not log_name or "/" in log_name or "\\" in log_name or log_name in {".", ".."}:
+        raise ValueError(f"Invalid log_name: {log_name!r}")
     if log_dir is None:
         log_dir = os.path.join(os.getcwd(), "logs")
-    log_file = os.path.join(log_dir, "xlvbatools.log")
+    log_file = os.path.abspath(os.path.join(log_dir, f"{log_name}.log")).replace("\\", "/")
     return log_file if os.path.exists(log_file) else None

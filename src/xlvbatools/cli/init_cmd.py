@@ -6,15 +6,20 @@ in the current working directory.
 """
 
 import importlib.resources
+import json
 import os
 import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from xlvbatools.config.schema import XlvbaConfig
+from xlvbatools.errors import ConfigurationError
+
 
 TEMPLATE_TOML = '''[xlvbatools]
-workbook = "{workbook}"
+workbook = {workbook_toml}
 vba_source = "vba_source"
 snapshots_dir = "snapshots"
 log_dir = "logs"
@@ -70,14 +75,32 @@ def run_init(args) -> InitOutput:
             f"xlvbatools.toml already exists at {config_path}; use --force to overwrite"
         )
 
-    # Determine workbook path
+    # Determine and validate workbook path
     detected = None if args.workbook else _find_workbook()
     workbook = args.workbook or detected or "workbook.xlsm"
+    candidate_cfg = XlvbaConfig(workbook=workbook, config_dir=os.getcwd())
+    errors = candidate_cfg.validate()
+    if errors:
+        raise ConfigurationError("; ".join(errors))
 
-    # Write config file
-    content = TEMPLATE_TOML.format(workbook=workbook.replace("\\", "/"))
-    with open(config_path, "w", encoding="utf-8") as f:
-        f.write(content)
+    # Write config file atomically with safe TOML basic-string escaping
+    normalized_workbook = (
+        workbook if workbook.startswith("\\\\") else workbook.replace("\\", "/")
+    )
+    content = TEMPLATE_TOML.format(workbook_toml=json.dumps(normalized_workbook))
+    fd, temp_path = tempfile.mkstemp(prefix=".xlvbatools.toml.", dir=os.getcwd())
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, config_path)
+    except BaseException:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
 
     # Create standard directories
     directories = (

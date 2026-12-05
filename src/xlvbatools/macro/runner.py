@@ -62,13 +62,32 @@ def _run_macro_once(
                 success=False,
                 phase="workbook_save",
                 primary_error=session.cleanup_result["workbook_save_error"],
+                error={
+                    "message": str(session.cleanup_result["workbook_save_error"]),
+                    "code": "workbook_save_failed",
+                },
             )
-        if session.cleanup_result.get("still_running"):
+        elif session.cleanup_result.get("workbook_close_error") and result.get("success"):
             result.update(
                 success=False,
-                phase="cleanup",
-                primary_error=f"Owned Excel PID {session.excel_pid} remained running after cleanup",
+                phase="workbook_close",
+                primary_error=session.cleanup_result["workbook_close_error"],
+                error={
+                    "message": str(session.cleanup_result["workbook_close_error"]),
+                    "code": "workbook_close_failed",
+                },
             )
+        if session.cleanup_result.get("still_running"):
+            cleanup_msg = f"Owned Excel PID {session.excel_pid} remained running after cleanup"
+            if result.get("success"):
+                result.update(
+                    success=False,
+                    phase="cleanup",
+                    primary_error=cleanup_msg,
+                    error={"message": cleanup_msg, "code": "cleanup_failed"},
+                )
+            else:
+                result["success"] = False
         return result
     except Exception as error:
         cleanup = session.cleanup_result if session is not None else {}

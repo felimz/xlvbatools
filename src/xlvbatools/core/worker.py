@@ -178,12 +178,11 @@ def _execute_worker_request_once(
                 "worker_pid": process.pid,
                 "phase": "worker_start",
             }
-            deadline = started + timeout
-            while process.poll() is None and time.monotonic() < deadline:
-                latest = _read_json(progress_path)
-                if latest:
-                    progress.update(latest)
-                time.sleep(0.05)
+            remaining = max(0.0, started + timeout - time.monotonic())
+            try:
+                process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                pass
 
             if process.poll() is None:
                 latest = _read_json(progress_path)

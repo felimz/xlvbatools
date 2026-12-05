@@ -26,18 +26,79 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
-import subprocess
+import zipfile
 from typing import Optional
 
 from xlvbatools._files import publish_tree
+from xlvbatools.vba._io import read_vba_lines
 
 logger = logging.getLogger(__name__)
 
 TS_FORMAT = "%Y%m%dT%H%M%S"
 SnapshotLog = list[dict]
+_ALLOWED_WORKBOOK_EXTENSIONS = frozenset({".xls", ".xlsb", ".xlsm", ".xlam", ".xltm"})
+_MAX_ARCHIVE_FILES = 10_000
+_MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
+
+
+def _safe_unpack_zip(archive: Path, destination: Path) -> None:
+    """Extract a zip archive while rejecting path traversal, symlinks, and zip bombs."""
+    dest_resolved = destination.resolve()
+    total_bytes = 0
+    with zipfile.ZipFile(archive, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > _MAX_ARCHIVE_FILES:
+            raise ValueError(f"Snapshot archive exceeds max file count ({_MAX_ARCHIVE_FILES}): {archive}")
+        for info in infos:
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == stat.S_IFLNK:
+                raise ValueError(f"Snapshot archive contains symlink member: {info.filename}")
+            member_path = Path(info.filename)
+            if member_path.is_absolute() or ".." in member_path.parts:
+                raise ValueError(f"Snapshot archive contains unsafe member path: {info.filename}")
+            target = (dest_resolved / member_path).resolve()
+            if target != dest_resolved and not target.is_relative_to(dest_resolved):
+                raise ValueError(f"Snapshot archive member escapes destination: {info.filename}")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            total_bytes += info.file_size
+            if total_bytes > _MAX_ARCHIVE_BYTES:
+                raise ValueError(f"Snapshot archive exceeds uncompressed size cap: {archive}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst, length=65536)
+
+
+def _copy_tree_rejecting_symlinks(src: Path, dst: Path) -> None:
+    """Copy a directory tree without following symlinks or junctions."""
+    is_junction = getattr(os.path, "isjunction", None)
+    dst.mkdir(parents=True, exist_ok=True)
+    for root, dirs, files in os.walk(src, followlinks=False):
+        root_path = Path(root)
+        rel = root_path.relative_to(src)
+        target_root = dst / rel
+        target_root.mkdir(parents=True, exist_ok=True)
+        safe_dirs = []
+        for d in sorted(dirs):
+            candidate = root_path / d
+            if candidate.is_symlink() or (is_junction is not None and is_junction(candidate)):
+                logger.warning("Skipping linked directory in VBA source: %s", candidate)
+                continue
+            safe_dirs.append(d)
+        dirs[:] = safe_dirs
+        for f in sorted(files):
+            candidate = root_path / f
+            if candidate.is_symlink():
+                logger.warning("Skipping symlink in VBA source: %s", candidate)
+                continue
+            shutil.copy2(candidate, target_root / f)
 
 
 def _snapshot_order(entry):
@@ -77,9 +138,9 @@ class _SnapshotStore:
         snapshots_dir: str,
         rolling_limit: int = 10,
     ):
-        self.workbook_path = os.path.abspath(workbook_path)
-        self.vba_source_dir = os.path.abspath(vba_source_dir)
-        self.snapshots_dir = os.path.abspath(snapshots_dir)
+        self.workbook_path = str(Path(workbook_path).resolve())
+        self.vba_source_dir = str(Path(vba_source_dir).resolve())
+        self.snapshots_dir = str(Path(snapshots_dir).resolve())
         if rolling_limit < 1:
             raise ValueError("rolling_limit must be at least one")
         self.rolling_limit = rolling_limit
@@ -97,45 +158,33 @@ class _SnapshotStore:
         return slug[:40].strip('-')
 
     def _get_git_info(self) -> Optional[dict]:
-        """Query branch name, commit hash, and dirty status of the workspace."""
+        """Query branch name, commit hash, and dirty status in one bounded git call."""
         try:
-            # Check if we are inside a git repository
+            cwd = os.path.dirname(self.workbook_path)
             res = subprocess.run(
-                ["git", "rev-parse", "--is-inside-work-tree"],
+                ["git", "status", "--porcelain=v2", "--branch"],
                 capture_output=True,
                 text=True,
                 check=False,
-                cwd=os.path.dirname(self.workbook_path),
+                cwd=cwd,
+                timeout=2.0,
             )
-            if res.returncode != 0 or res.stdout.strip() != "true":
+            if res.returncode != 0:
                 return None
 
-            # Get branch name
-            branch_res = subprocess.run(
-                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                capture_output=True,
-                text=True,
-                cwd=os.path.dirname(self.workbook_path),
-            )
-            branch = branch_res.stdout.strip() if branch_res.returncode == 0 else "unknown"
-
-            # Get commit hash
-            commit_res = subprocess.run(
-                ["git", "rev-parse", "HEAD"],
-                capture_output=True,
-                text=True,
-                cwd=os.path.dirname(self.workbook_path),
-            )
-            commit = commit_res.stdout.strip() if commit_res.returncode == 0 else "unknown"
-
-            # Get dirty status (are there uncommitted changes?)
-            status_res = subprocess.run(
-                ["git", "status", "--porcelain"],
-                capture_output=True,
-                text=True,
-                cwd=os.path.dirname(self.workbook_path),
-            )
-            is_dirty = bool(status_res.stdout.strip()) if status_res.returncode == 0 else False
+            branch = "unknown"
+            commit = "unknown"
+            is_dirty = False
+            for line in res.stdout.splitlines():
+                if line.startswith("# branch.oid "):
+                    oid = line[len("# branch.oid "):].strip()
+                    if oid and oid != "(initial)":
+                        commit = oid
+                elif line.startswith("# branch.head "):
+                    head = line[len("# branch.head "):].strip()
+                    branch = "HEAD" if head == "(detached)" else (head or "unknown")
+                elif not line.startswith("#") and line.strip():
+                    is_dirty = True
 
             return {
                 "branch": branch,
@@ -145,7 +194,6 @@ class _SnapshotStore:
         except Exception:
             return None
 
-    @_serialized
     def create(
         self,
         description: str = "",
@@ -160,9 +208,35 @@ class _SnapshotStore:
 
         Returns the snapshot ID (timestamp string).
         """
-        now = datetime.datetime.now()
+        # Gather git metadata before acquiring the exclusive snapshot lock.
+        git_info = self._get_git_info()
+        return self._create_locked(
+            description=description,
+            milestone=milestone,
+            git_info=git_info,
+            _defer_prune=_defer_prune,
+            _injection_backup=_injection_backup,
+            _workbook_source=_workbook_source,
+        )
+
+    @_serialized
+    def _create_locked(
+        self,
+        description: str = "",
+        milestone: bool = False,
+        *,
+        git_info: Optional[dict] = None,
+        _defer_prune: bool = False,
+        _injection_backup: bool = False,
+        _workbook_source: Path | None = None,
+    ) -> str:
+        now = datetime.datetime.now(datetime.timezone.utc)
         base_snapshot_id = now.strftime(TS_FORMAT)
         log = self._load_log()
+        if log:
+            latest_stamp = max(entry["snapshot_id"].partition("-")[0] for entry in log)
+            if latest_stamp > base_snapshot_id:
+                base_snapshot_id = latest_stamp
         sequences = [
             int(identifier.partition("-")[2] or 0)
             for entry in log
@@ -183,7 +257,11 @@ class _SnapshotStore:
         folder = Path(dest_dir)
         workbook = Path(self.workbook_path)
         basename = snapshot_id + suffix
-        extension = workbook.suffix if workbook.suffix.casefold() in {".xls", ".xlsb", ".xlsm"} else ".xlsm"
+        extension = (
+            workbook.suffix
+            if workbook.suffix.casefold() in _ALLOWED_WORKBOOK_EXTENSIONS
+            else ".xlsm"
+        )
         binary = folder / (basename + extension)
         source_name = f"{subfolder}/{basename}_vba"
         archive = folder / (basename + "_vba.zip")
@@ -198,7 +276,7 @@ class _SnapshotStore:
             has_source = source.is_dir()
             if has_source:
                 staged_source = Path(staging) / "source"
-                shutil.copytree(source, staged_source)
+                _copy_tree_rejecting_symlinks(source, staged_source)
                 vba_hash = self._hash_vba_source(str(staged_source))
                 staged_zip = shutil.make_archive(str(staged_source), "zip", staged_source)
                 os.replace(staged_zip, archive)
@@ -216,7 +294,7 @@ class _SnapshotStore:
                 "vba_hash": vba_hash,
                 "vba_archive_hash": self._hash_file(str(archive)) if has_source else None,
                 "milestone": milestone,
-                "git": self._get_git_info(),
+                "git": git_info,
             }
             os.replace(staged_binary, binary)
             rollback.callback(binary.unlink, missing_ok=True)
@@ -233,7 +311,10 @@ class _SnapshotStore:
             self._save_log([item for item in log if item not in expired] + [entry])
             rollback.pop_all()
         for item in expired:
-            self._delete_snapshot_files(item)
+            try:
+                self._delete_snapshot_files(item)
+            except OSError as exc:
+                logger.warning("Failed to delete expired snapshot %s: %s", item.get("snapshot_id"), exc)
         logger.info(f"Snapshot created: {snapshot_id} ({description or 'no description'})")
         return snapshot_id
 
@@ -289,9 +370,9 @@ class _SnapshotStore:
                     if expected and self._hash_file(str(archive)) != expected:
                         raise ValueError(f"Snapshot VBA archive checksum mismatch: {archive}")
                     restored_source.mkdir()
-                    shutil.unpack_archive(archive, restored_source, "zip")
+                    _safe_unpack_zip(archive, restored_source)
                 elif directory.is_dir():
-                    shutil.copytree(directory, restored_source)
+                    _copy_tree_rejecting_symlinks(directory, restored_source)
                 else:
                     raise FileNotFoundError(f"Snapshot VBA source not found: {archive}")
 
@@ -337,8 +418,11 @@ class _SnapshotStore:
         vba_zip = self._artifact_path(vba_dir + ".zip")
 
         if os.path.exists(vba_zip):
+            expected = entry.get("vba_archive_hash")
+            if expected and self._hash_file(str(vba_zip)) != expected:
+                raise ValueError(f"Snapshot VBA archive checksum mismatch: {vba_zip}")
             with tempfile.TemporaryDirectory() as temp_vba:
-                shutil.unpack_archive(vba_zip, temp_vba, 'zip')
+                _safe_unpack_zip(vba_zip, Path(temp_vba))
                 return self._diff_directories(temp_vba, self.vba_source_dir)
         elif os.path.isdir(vba_snapshot):
             return self._diff_directories(str(vba_snapshot), self.vba_source_dir)
@@ -348,6 +432,8 @@ class _SnapshotStore:
     @_serialized
     def prune(self, keep: int = 10) -> int:
         """Remove old rolling snapshots, keeping the most recent `keep`."""
+        if keep < 1:
+            raise ValueError("keep must be at least one")
         log = self._load_log()
         non_milestones = [e for e in log if not e.get("milestone", False)]
 
@@ -357,7 +443,10 @@ class _SnapshotStore:
         to_remove = non_milestones[:-keep]
         self._save_log([entry for entry in log if entry not in to_remove])
         for entry in to_remove:
-            self._delete_snapshot_files(entry)
+            try:
+                self._delete_snapshot_files(entry)
+            except OSError as exc:
+                logger.warning("Failed to delete pruned snapshot %s: %s", entry.get("snapshot_id"), exc)
         logger.info(f"Pruned {len(to_remove)} old snapshots")
         return len(to_remove)
 
@@ -407,27 +496,30 @@ class _SnapshotStore:
         os.makedirs(self.snapshots_dir, exist_ok=True)
         lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR)
         acquired = False
-        for _ in range(50):  # Retry up to 5 seconds
-            try:
-                os.lseek(lock_fd, 0, os.SEEK_SET)
-                if os.name == "nt":
-                    import msvcrt
+        try:
+            for _ in range(50):  # Retry up to 5 seconds
+                try:
+                    os.lseek(lock_fd, 0, os.SEEK_SET)
+                    if sys.platform == "win32":
+                        import msvcrt
 
-                    msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
+                        msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
 
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-                break
-            except OSError:
-                time.sleep(0.1)
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError:
+                    time.sleep(0.1)
 
-        if not acquired:
+            if not acquired:
+                raise TimeoutError(
+                    f"Could not acquire snapshot lock within 5 seconds: {lock_path}"
+                )
+        except BaseException:
             os.close(lock_fd)
-            raise TimeoutError(
-                f"Could not acquire snapshot lock within 5 seconds: {lock_path}"
-            )
+            raise
 
         self._lock_state.held = True
         try:
@@ -436,7 +528,7 @@ class _SnapshotStore:
             self._lock_state.held = False
             try:
                 os.lseek(lock_fd, 0, os.SEEK_SET)
-                if os.name == "nt":
+                if sys.platform == "win32":
                     import msvcrt
 
                     msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
@@ -462,7 +554,7 @@ class _SnapshotStore:
                 # or rolling/milestones subfolders. Each belongs to its own ID.
                 identifier = entry["snapshot_id"]
                 binary = self._artifact_path(entry["workbook_file"])
-                if (binary.suffix.casefold() not in {".xls", ".xlsb", ".xlsm"} or
+                if (binary.suffix.casefold() not in _ALLOWED_WORKBOOK_EXTENSIONS or
                         not (binary.stem == identifier or binary.stem.startswith(identifier + "_"))):
                     raise ValueError(f"Invalid workbook artifact for snapshot {identifier}")
                 if entry.get("vba_source_dir"):
@@ -528,22 +620,29 @@ class _SnapshotStore:
                 dirs.sort()
                 for fname in sorted(files):
                     if fname.casefold().endswith((".bas", ".cls", ".frm", ".frx", ".dsr", ".dsx", ".json")):
-                        with open(os.path.join(root, fname), "rb") as f:
-                            h.update(f.read())
+                        full_path = os.path.join(root, fname)
+                        rel = os.path.relpath(full_path, source_dir).replace("\\", "/")
+                        size = os.path.getsize(full_path)
+                        h.update(f"{rel}\0{size}\0".encode("utf-8"))
+                        with open(full_path, "rb") as f:
+                            while chunk := f.read(8192):
+                                h.update(chunk)
         return h.hexdigest()[:16]
 
     def _diff_directories(self, dir_a: str, dir_b: str) -> str:
         import difflib
 
         files_a, files_b = set(), set()
-        for root, _, files in os.walk(dir_a):
+        for root, dirs, files in os.walk(dir_a):
+            dirs.sort()
             for f in files:
                 if f.casefold().endswith((".bas", ".cls", ".frm", ".dsr", ".frx", ".dsx")):
-                    files_a.add(os.path.relpath(os.path.join(root, f), dir_a))
-        for root, _, files in os.walk(dir_b):
+                    files_a.add(os.path.relpath(os.path.join(root, f), dir_a).replace("\\", "/"))
+        for root, dirs, files in os.walk(dir_b):
+            dirs.sort()
             for f in files:
                 if f.casefold().endswith((".bas", ".cls", ".frm", ".dsr", ".frx", ".dsx")):
-                    files_b.add(os.path.relpath(os.path.join(root, f), dir_b))
+                    files_b.add(os.path.relpath(os.path.join(root, f), dir_b).replace("\\", "/"))
 
         output = []
         for fname in sorted(files_a | files_b):
@@ -557,7 +656,6 @@ class _SnapshotStore:
                 if self._hash_file(os.path.join(dir_a, fname)) != self._hash_file(os.path.join(dir_b, fname)):
                     output.append(f"  * MODIFIED: {fname} (binary)")
                 continue
-            from xlvbatools.vba._io import read_vba_lines
             a_lines = read_vba_lines(os.path.join(dir_a, fname))
             b_lines = read_vba_lines(os.path.join(dir_b, fname))
             if a_lines != b_lines:

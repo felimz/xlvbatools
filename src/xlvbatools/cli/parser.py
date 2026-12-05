@@ -92,13 +92,17 @@ def _worker_options(parser: argparse.ArgumentParser, *, timeout: float = 120.0) 
     )
 
 
-def _presentation_options(parser: argparse.ArgumentParser) -> None:
+def _presentation_options(
+    parser: argparse.ArgumentParser,
+    *,
+    inherit: bool = False,
+) -> None:
     """Add the common machine-first output contract to one command."""
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
         "--output-format",
         choices=("json", "text", "table"),
-        default="json",
+        default=argparse.SUPPRESS if inherit else "json",
         help="Output presentation (default: json OperationResult envelope)",
     )
     group.add_argument(
@@ -106,6 +110,7 @@ def _presentation_options(parser: argparse.ArgumentParser) -> None:
         dest="output_format",
         action="store_const",
         const="text",
+        default=argparse.SUPPRESS,
         help="Print concise text instead of JSON",
     )
     group.add_argument(
@@ -113,6 +118,7 @@ def _presentation_options(parser: argparse.ArgumentParser) -> None:
         dest="output_format",
         action="store_const",
         const="table",
+        default=argparse.SUPPRESS,
         help="Print an aligned table instead of JSON",
     )
 
@@ -352,7 +358,7 @@ def _register_debug(subparsers: Any) -> None:
     parser = _command_parser(subparsers, "debug")
     parser.add_argument("--workbook", "-w", help="Workbook path; overrides configuration")
     parser.add_argument("--no-vbe", action="store_true", help="Open Excel without opening the VBE")
-    parser.set_defaults(func=commands._cmd_debug)
+    parser.set_defaults(func=commands._cmd_debug, output_format="text")
 
 
 def _register_search(subparsers: Any) -> None:
@@ -403,7 +409,7 @@ def _register_agents(subparsers: Any) -> None:
     install.add_argument(
         "--force", action="store_true", help="Overwrite packaged files that already exist"
     )
-    _presentation_options(install)
+    _presentation_options(install, inherit=True)
     install.set_defaults(func=commands._cmd_agents)
     parser.set_defaults(func=commands._cmd_agents)
 

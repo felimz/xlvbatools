@@ -62,6 +62,16 @@ def _validate_a1_range(value: str) -> str:
     return address
 
 
+def _a1_range_shape(address: str) -> tuple[int, int]:
+    """Return (row_count, col_count) for a validated A1 range."""
+    match = _RANGE_RE.fullmatch(address)
+    assert match is not None
+    c1, r1, c2, r2 = match.groups()
+    col1, row1 = _excel_column_number(c1), int(r1)
+    if c2 is None or r2 is None:
+        return (1, 1)
+    col2, row2 = _excel_column_number(c2), int(r2)
+    return (abs(row2 - row1) + 1, abs(col2 - col1) + 1)
 def _validate_json_scalar(value: Any, *, label: str) -> None:
     if isinstance(value, float) and not math.isfinite(value):
         raise ValueError(f"{label} must not contain NaN or infinite values")
@@ -176,7 +186,17 @@ class ModifyStep:
             normalized = address.replace("$", "").casefold()
             if normalized in seen:
                 raise ValueError(f"duplicate range assignment: {address!r}")
-            assignments[address] = _freeze_range_value(raw_value)
+            frozen_value = _freeze_range_value(raw_value)
+            if isinstance(frozen_value, tuple):
+                expected_rows, expected_cols = _a1_range_shape(address)
+                actual_rows = len(frozen_value)
+                actual_cols = len(frozen_value[0]) if isinstance(frozen_value[0], tuple) else 0
+                if (actual_rows, actual_cols) != (expected_rows, expected_cols):
+                    raise ValueError(
+                        f"range {address!r} expects shape ({expected_rows}, {expected_cols}), "
+                        f"got ({actual_rows}, {actual_cols})"
+                    )
+            assignments[address] = frozen_value
             seen.add(normalized)
         object.__setattr__(self, "sheet", sheet)
         object.__setattr__(self, "values", MappingProxyType(assignments))

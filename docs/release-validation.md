@@ -34,19 +34,7 @@ was `e3f993622c7f2ff2dcd2462ec2692fb5d9c7e73762ad30e73a4e9e59355d7f3b`.
 
 # Static quality and minimum offline coverage gates.
 .venv\Scripts\ruff.exe check src tests scripts
-.venv\Scripts\mypy.exe --follow-imports=skip `
-  src/xlvbatools/project.py `
-  src/xlvbatools/execution.py `
-  src/xlvbatools/results.py `
-  src/xlvbatools/outputs.py `
-  src/xlvbatools/workflow.py `
-  src/xlvbatools/core/workflow.py `
-  src/xlvbatools/analysis/filtering.py `
-  src/xlvbatools/vba/differ.py `
-  src/xlvbatools/workbook/dumper.py `
-  src/xlvbatools/workbook/modifier.py `
-  src/xlvbatools/snapshots.py `
-  src/xlvbatools/cli
+.venv\Scripts\mypy.exe src/xlvbatools
 .venv\Scripts\python.exe -m pytest --cov=xlvbatools --cov-fail-under=60
 
 # Build-isolated wheel installed into a fresh consumer environment.
@@ -59,14 +47,18 @@ was `e3f993622c7f2ff2dcd2462ec2692fb5d9c7e73762ad30e73a4e9e59355d7f3b`.
 .venv\Scripts\python.exe scripts/test.py excel-smoke
 
 # Full disposable-workbook live Excel coverage without long stress loops.
-.venv\Scripts\python.exe scripts/test.py excel
+.venv\Scripts\python.exe scripts/test.py excel --workers 3
 
 # Sequential native teardown plus 5 direct sessions, 50 Project.run
-# operations, and 25 workflows.
-.venv\Scripts\python.exe scripts/test.py stress
+# operations, and 25 workflows (use --profile release for 10/5/5 fast gate).
+.venv\Scripts\python.exe scripts/test.py stress --workers 3
 
 # Complete upstream gate; external consumer workbooks remain separate.
-.venv\Scripts\python.exe scripts/test.py all
+.venv\Scripts\python.exe scripts/test.py all --workers 3
+
+# One-command parallel release qualification (clean clone build, static checks,
+# concurrent Python 3.11-3.15 wheel/sdist matrix, and parallel live Excel).
+.venv\Scripts\python.exe scripts/qualify.py --profile soak --workers 3
 ```
 
 See [Testing](testing.md) for marker ownership, expected scope, and the
@@ -391,3 +383,22 @@ Candidate qualification does not replace adoption checks against the published
 wheel. Exact-artifact installation and production-workbook compile results are
 reported in the GitHub release notes; downstream projects must pin and validate
 that artifact rather than treating the candidate's version metadata as a release.
+
+## v1.5.4 validation record
+
+The `v1.5.4` release completed with:
+
+- clean Ruff (`ruff check src tests scripts`), full-package `mypy src/xlvbatools`
+  (59 source files, zero issues), documentation/template parity, and repository
+  hygiene checks;
+- 501 passing offline tests with 71.60% coverage;
+- batched single-process disposable fixture generation building all 11 workbook
+  templates in 11.6 seconds;
+- all 32 live Excel acceptance tests passing in 187.3 seconds across 3 parallel
+  lanes (`desktop_ui` serial screenshot lane plus 2 headless lanes, down from
+  the 537-second serial baseline) with zero native COM finalizer diagnostics;
+- 10 of 10 VAL-02 failed-open shutdown trials exiting gracefully in 70.4 seconds
+  with zero forced terminations;
+- all 6 lifecycle stress tests passing in 128.3 seconds under `--profile release
+  --workers 3` (down from the 960-second serial baseline); and
+- zero residual Excel or xlvbatools worker processes after live validation.

@@ -84,6 +84,12 @@ Run live Excel smoke coverage without the long lifecycle loops:
 .venv\Scripts\python.exe scripts/test.py excel-smoke
 ```
 
+Run full live Excel acceptance in parallel lanes or full release qualification:
+```bash
+.venv\Scripts\python.exe scripts/test.py excel --workers 3
+.venv\Scripts\python.exe scripts/qualify.py --profile release --workers 3
+```
+
 Use `scripts/test.py` for named live tiers so pytest output is captured through
 a seekable file and Excel descendants cannot retain the terminal pipe.
 
@@ -100,8 +106,9 @@ downstream workbooks are accepted only through an explicit
 
 * **Public API:** Add public behavior through `Project`, typed requests/results,
   and `xlvbatools.__all__`. Do not expose worker backends or COM objects.
-* **Type Safety:** The project uses PEP 561 types. New public behavior requires
-  explicit annotations and typed result data.
+* **Type Safety:** The project uses PEP 561 types and checks the full
+  `src/xlvbatools` package with `mypy src/xlvbatools`. New public behavior
+  requires explicit annotations and typed result data.
 * **Workflow Safety:** Validate all workflow steps before Excel starts, keep
   `session_start` as the no-replay boundary, and use one parent-enforced
   timeout for the complete workflow.

@@ -6,12 +6,15 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 import gc
+import logging
 import time
 from typing import Any
 
 from PIL import Image
 
 from xlvbatools.rendering import GridlineOptions, _paint_gridlines
+
+logger = logging.getLogger(__name__)
 
 
 class NativeCaptureError(RuntimeError):
@@ -68,7 +71,7 @@ def _physical_pixels():
 
 
 def _window_pixels(hwnd: int):
-    import win32gui  # type: ignore[import-untyped]
+    import win32gui
 
     class BitmapInfo(ctypes.Structure):
         _fields_ = [
@@ -99,6 +102,8 @@ def _window_pixels(hwnd: int):
     dc = memory = bitmap = old = None
     try:
         dc = user.GetDC(hwnd)
+        if not dc:
+            raise NativeCaptureError("Could not acquire device context for native capture")
         memory = gdi.CreateCompatibleDC(dc)
         bits = ctypes.c_void_p()
         info = BitmapInfo(
@@ -106,9 +111,12 @@ def _window_pixels(hwnd: int):
             width * height * 4, 0, 0, 0, 0,
         )
         bitmap = gdi.CreateDIBSection(dc, ctypes.byref(info), 0, ctypes.byref(bits), None, 0)
-        if not dc or not memory or not bitmap or not bits.value:
+        if not memory or not bitmap or not bits.value:
             raise NativeCaptureError("Could not allocate the native capture surface")
         old = gdi.SelectObject(memory, bitmap)
+        if not old or old == -1 or old == 0xFFFFFFFF or old == 0xFFFFFFFFFFFFFFFF:
+            old = None
+            raise NativeCaptureError("Could not select native capture bitmap")
         if not user.PrintWindow(hwnd, memory, 3):
             raise NativeCaptureError("Excel did not render its native window")
         return Image.frombytes(
@@ -128,7 +136,10 @@ def _window_pixels(hwnd: int):
 def _frame(window):
     import win32gui
 
-    return win32gui.GetAncestor(int(window.Hwnd), 2)
+    hwnd = win32gui.GetAncestor(int(window.Hwnd), 2)
+    if not hwnd:
+        raise NativeCaptureError("The owned Excel frame window is unavailable")
+    return hwnd
 
 
 def _canvas(window):
@@ -153,7 +164,7 @@ def _paint(hwnd):
     win32gui.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004 | 0x0080 | 0x0100)
     win32gui.UpdateWindow(hwnd)
     ExcelSession._pump_shutdown_messages()
-    time.sleep(0.2)
+    time.sleep(0.06)
 
 
 def _grid_origin(window, origin, size):
@@ -237,32 +248,38 @@ def _prepare(excel, book, row, column, outside, viewport, signature=None, maximu
 
     book.Activate()
     sheet = book.Worksheets(1)
+    sheet.Activate()
     window = excel.ActiveWindow
     try:
         sheet.Cells(*outside).Select()
-        window.ScrollRow, window.ScrollColumn = row, column
         window.DisplayHeadings = True
         window.WindowState = -4143
         window.Visible = True
-        hwnd = _frame(window)
-        win32gui.SetWindowPos(hwnd, 0, -30000, -30000, *viewport, 0x0004 | 0x0010)
-        excel.Visible = True
-        book.Activate()
-        sheet.Activate()
-        window = excel.ActiveWindow
         window.ScrollRow, window.ScrollColumn = row, column
         hwnd = _frame(window)
         win32gui.SetWindowPos(hwnd, 0, -30000, -30000, *viewport, 0x0004 | 0x0010)
+        if not bool(excel.Visible):
+            excel.Visible = True
+            book.Activate()
+            sheet.Activate()
+            window = excel.ActiveWindow
+            window.ScrollRow, window.ScrollColumn = row, column
+            hwnd = _frame(window)
+            win32gui.SetWindowPos(hwnd, 0, -30000, -30000, *viewport, 0x0004 | 0x0010)
         canvas = _canvas(window)
         _paint(canvas)
         origin = win32gui.ClientToScreen(canvas, (0, 0))
         _, _, width, height = win32gui.GetClientRect(canvas)
         if signature is None:
             left, top = _grid_origin(window, origin, (width, height))
-        else:
-            with _window_pixels(canvas) as pixels:
-                left, top = _heading_origin(pixels, signature, maximum_header_width)
-        return canvas, origin, left, top, width, height
+            return canvas, origin, left, top, width, height, None
+        pixels = _window_pixels(canvas)
+        try:
+            left, top = _heading_origin(pixels, signature, maximum_header_width)
+        except BaseException:
+            pixels.close()
+            raise
+        return canvas, origin, left, top, width, height, pixels
     finally:
         sheet = window = book = excel = None
 
@@ -328,6 +345,8 @@ def _match_column_width(column, point_width, initial_width):
             actual = float(column.Width)
             if abs(actual - point_width) < 0.0001:
                 return
+            if actual <= 0.0:
+                break
             character_width = float(column.ColumnWidth)
             column.ColumnWidth = min(255, max(1 / 256, character_width * point_width / actual))
         low, high = 1, 255 * 256
@@ -352,29 +371,42 @@ def capture_native_sheet(excel, book, sheet, target, *, preserve_borders=True) -
 
     reference = source_window = reference_window = reference_sheet = font = signature = None
     source_signature = None
-    tiles = []
-    source_window = excel.ActiveWindow
-    if str(source_window.ActiveSheet.Parent.Name) != str(book.Name):
-        source_window = book.Windows(1)
-    saved = {name: getattr(source_window, name) for name in (
-        "ScrollRow", "ScrollColumn", "DisplayHeadings", "View", "FreezePanes",
-        "SplitRow", "SplitColumn", "WindowState",
-    )}
-    pane_scrolls = [
-        (int(source_window.Panes(index).ScrollRow), int(source_window.Panes(index).ScrollColumn))
-        for index in range(1, int(source_window.Panes.Count) + 1)
-    ]
-    active_pane = int(source_window.ActivePane.Index)
-    original_sheet = str(source_window.ActiveSheet.Name)
-    visible, updating = bool(excel.Visible), bool(excel.ScreenUpdating)
-    try:
-        selected = str(source_window.RangeSelection.Address)
-    except Exception:
-        selected = None
+    tiles: list[dict[str, Any]] = []
+    saved: dict[str, Any] | None = None
+    pane_scrolls: list[tuple[int, int]] = []
+    active_pane = 1
+    original_sheet: str | None = None
+    visible = False
+    updating = True
+    selected: str | None = None
+    hwnd = 0
+    rectangle: tuple[int, int, int, int] | None = None
+    body = columns = rows = corner = None
+    returned_pixels = False
+
     with _physical_pixels():
-        hwnd = _frame(source_window)
-        rectangle = win32gui.GetWindowRect(hwnd)
         try:
+            source_window = excel.ActiveWindow
+            if source_window is None or str(source_window.ActiveSheet.Parent.Name) != str(book.Name):
+                source_window = book.Windows(1)
+            saved = {name: getattr(source_window, name) for name in (
+                "ScrollRow", "ScrollColumn", "DisplayHeadings", "View", "FreezePanes",
+                "SplitRow", "SplitColumn", "WindowState",
+            )}
+            pane_scrolls = [
+                (int(source_window.Panes(index).ScrollRow), int(source_window.Panes(index).ScrollColumn))
+                for index in range(1, int(source_window.Panes.Count) + 1)
+            ]
+            active_pane = int(source_window.ActivePane.Index)
+            original_sheet = str(source_window.ActiveSheet.Name)
+            visible, updating = bool(excel.Visible), bool(excel.ScreenUpdating)
+            try:
+                selected = str(source_window.RangeSelection.Address)
+            except Exception:
+                selected = None
+            hwnd = _frame(source_window)
+            rectangle = win32gui.GetWindowRect(hwnd)
+
             book.Activate()
             sheet.Activate()
             if bool(source_window.DisplayRightToLeft):
@@ -388,6 +420,10 @@ def capture_native_sheet(excel, book, sheet, target, *, preserve_borders=True) -
             first_row, first_column = int(target.Row), int(target.Column)
             last_row = first_row + int(target.Rows.Count) - 1
             last_column = first_column + int(target.Columns.Count) - 1
+            widths = [float(sheet.Columns(i).Width) for i in range(first_column, last_column + 1)]
+            heights = [float(sheet.Rows(i).Height) for i in range(first_row, last_row + 1)]
+            if not any(widths) or not any(heights):
+                raise NativeCaptureError("Target range has no visible rows or columns to capture")
             source_window.DisplayHeadings = True
             source_window.Visible = True
             sheet.Cells(min(last_row + 1, 1048576), min(last_column + 1, 16384)).Select()
@@ -401,8 +437,6 @@ def capture_native_sheet(excel, book, sheet, target, *, preserve_borders=True) -
             source_left, source_top = _grid_origin(source_window, origin, (cw, ch))
             with _window_pixels(canvas) as calibration:
                 source_signature = calibration.crop((max(0, source_left - 8), 0, source_left, source_top))
-            widths = [float(sheet.Columns(i).Width) for i in range(first_column, last_column + 1)]
-            heights = [float(sheet.Rows(i).Height) for i in range(first_row, last_row + 1)]
             font = book.Styles("Normal").Font
             font_values = {name: getattr(font, name) for name in ("Name", "Size", "Bold", "Italic")}
             font = None
@@ -424,7 +458,7 @@ def capture_native_sheet(excel, book, sheet, target, *, preserve_borders=True) -
             reference_window.DisplayGridlines = True
             reference_window.GridlineColorIndex = -4105
             reference_window.View = 1
-            ref_canvas, _, left, top, _, _ = _prepare(
+            ref_canvas, _, left, top, _, _, _ = _prepare(
                 excel, reference, 1, 1, (20, 20), viewport,
             )
             try:
@@ -447,7 +481,7 @@ def capture_native_sheet(excel, book, sheet, target, *, preserve_borders=True) -
                 reference_sheet.Rows(index).Hidden = height == 0
                 if abs(float(reference_sheet.Rows(index).Height) - height) > 0.0001:
                     raise NativeCaptureError("Reference row height differs from the source")
-            ref_canvas, _, left, top, _, _ = _prepare(
+            ref_canvas, _, left, top, _, _, _ = _prepare(
                 excel, reference, 1, 1, (20, 20), viewport,
             )
             with _window_pixels(ref_canvas) as calibration:
@@ -465,13 +499,13 @@ def capture_native_sheet(excel, book, sheet, target, *, preserve_borders=True) -
                         outside = (max(1, first_row - 1), outside[1])
                     if outside[1] == last_column:
                         outside = (outside[0], max(1, first_column - 1))
-                    ref_canvas, ref_origin, left, top, width, height = _prepare(
+                    ref_canvas, ref_origin, left, top, width, height, prepared_pixels = _prepare(
                         excel, reference, row, column, outside, viewport,
                         signature, header_w,
                     )
                     try:
                         budget_x, budget_y = width - header_w - 128, height - header_h - 128
-                        with _window_pixels(ref_canvas) as reference_pixels:
+                        with prepared_pixels if prepared_pixels is not None else _window_pixels(ref_canvas) as reference_pixels:
                             col_end, x_bounds = _axis_bounds(
                                 [reference_pixels.getpixel((x, top + 2))
                                  for x in range(left, left + budget_x)],
@@ -534,6 +568,8 @@ def capture_native_sheet(excel, book, sheet, target, *, preserve_borders=True) -
                     raise NativeCaptureError("Native screenshot exceeds the output axis limit")
             if not grid_color or not grid_width:
                 raise NativeCaptureError("Could not sample Excel's native grid style")
+            if output_width <= 0 or output_height <= 0:
+                raise NativeCaptureError("Captured native worksheet image is empty")
             left = max(tile["rows"].width for tile in tiles)
             top = tiles[0]["columns"].height
             body = Image.new("RGB", (output_width, output_height))
@@ -553,7 +589,11 @@ def capture_native_sheet(excel, book, sheet, target, *, preserve_borders=True) -
                         with strip.crop((0, 0, 1, strip.height)) as edge:
                             rows.paste(edge.resize((extra, strip.height)), (0, tile["y"]))
                     rows.paste(strip, (extra, tile["y"]))
-            return NativePixels(
+            protected_edges = (
+                _border_segments(sheet, first_row, first_column, all_x, all_y)
+                if preserve_borders else ()
+            )
+            result = NativePixels(
                 body, columns, rows, corner, all_x, all_y, grid_color, grid_width,
                 {"capture_backend": "excel_window", "dpi": dpi, "zoom": zoom,
                  "tiles": len(tiles), "header_source": "native_pixels",
@@ -565,10 +605,15 @@ def capture_native_sheet(excel, book, sheet, target, *, preserve_borders=True) -
                          "x", "y", "source_hwnd", "source_rectangle", "logical_bounds",
                      )} for tile in tiles
                  ]},
-                _border_segments(sheet, first_row, first_column, all_x, all_y)
-                if preserve_borders else (),
+                protected_edges,
             )
+            returned_pixels = True
+            return result
         finally:
+            if not returned_pixels:
+                for img in (body, columns, rows, corner):
+                    if img is not None:
+                        img.close()
             if signature is not None:
                 signature.close()
             if source_signature is not None:
@@ -578,33 +623,54 @@ def capture_native_sheet(excel, book, sheet, target, *, preserve_borders=True) -
                     tile[name].close()
             font = reference_sheet = reference_window = None
             if reference is not None:
-                reference.Close(False)
+                try:
+                    reference.Close(False)
+                except Exception:
+                    logger.debug("Could not close reference workbook during capture cleanup", exc_info=True)
             reference = None
             try:
-                book.Activate()
-                book.Sheets(original_sheet).Activate()
-                source_window.FreezePanes = False
-                source_window.View = saved["View"]
-                source_window.SplitRow = source_window.SplitColumn = 0
-                source_window.ScrollRow, source_window.ScrollColumn = pane_scrolls[0]
-                source_window.SplitRow = saved["SplitRow"]
-                source_window.SplitColumn = saved["SplitColumn"]
-                source_window.FreezePanes = saved["FreezePanes"]
-                source_window.DisplayHeadings = saved["DisplayHeadings"]
-                if selected is not None:
-                    book.Sheets(original_sheet).Range(selected).Select()
-                win32gui.SetWindowPos(
-                    hwnd, 0, rectangle[0], rectangle[1],
-                    rectangle[2] - rectangle[0], rectangle[3] - rectangle[1], 0x0004 | 0x0010,
-                )
-                source_window.WindowState = saved["WindowState"]
-                excel.Visible, excel.ScreenUpdating = visible, updating
-                source_window.Panes(active_pane).Activate()
-                for index, (pane_row, pane_column) in enumerate(pane_scrolls, 1):
-                    source_window.Panes(index).ScrollRow = pane_row
-                    source_window.Panes(index).ScrollColumn = pane_column
-                source_window.ScrollRow = saved["ScrollRow"]
-                source_window.ScrollColumn = saved["ScrollColumn"]
+                if saved is not None and source_window is not None and original_sheet is not None:
+                    try:
+                        book.Activate()
+                        book.Sheets(original_sheet).Activate()
+                        source_window.FreezePanes = False
+                        source_window.View = saved["View"]
+                        source_window.SplitRow = source_window.SplitColumn = 0
+                        if pane_scrolls:
+                            source_window.ScrollRow, source_window.ScrollColumn = pane_scrolls[0]
+                        source_window.SplitRow = saved["SplitRow"]
+                        source_window.SplitColumn = saved["SplitColumn"]
+                        source_window.FreezePanes = saved["FreezePanes"]
+                        source_window.DisplayHeadings = saved["DisplayHeadings"]
+                    except Exception:
+                        logger.debug("Could not restore worksheet view state after capture", exc_info=True)
+                    if selected is not None:
+                        try:
+                            book.Sheets(original_sheet).Range(selected).Select()
+                        except Exception:
+                            logger.debug("Could not restore original selection after capture", exc_info=True)
+                    if hwnd and rectangle is not None:
+                        try:
+                            win32gui.SetWindowPos(
+                                hwnd, 0, rectangle[0], rectangle[1],
+                                rectangle[2] - rectangle[0], rectangle[3] - rectangle[1], 0x0004 | 0x0010,
+                            )
+                            source_window.WindowState = saved["WindowState"]
+                        except Exception:
+                            logger.debug("Could not restore Excel window geometry after capture", exc_info=True)
+                    try:
+                        excel.Visible, excel.ScreenUpdating = visible, updating
+                    except Exception:
+                        logger.debug("Could not restore Excel visibility/ScreenUpdating", exc_info=True)
+                    try:
+                        source_window.Panes(active_pane).Activate()
+                        for index, (pane_row, pane_column) in enumerate(pane_scrolls, 1):
+                            source_window.Panes(index).ScrollRow = pane_row
+                            source_window.Panes(index).ScrollColumn = pane_column
+                        source_window.ScrollRow = saved["ScrollRow"]
+                        source_window.ScrollColumn = saved["ScrollColumn"]
+                    except Exception:
+                        logger.debug("Could not restore pane scroll state after capture", exc_info=True)
             finally:
                 source_window = None
                 book = sheet = target = excel = None

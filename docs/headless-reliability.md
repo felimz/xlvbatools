@@ -30,10 +30,15 @@ through `Project`; implementation subpackages are not an alternate public API.
   `Application.Quit` directly. It creates a sentinel only when closing a
   target workbook.
 - Teardown waits for graceful Excel/VBE exit before targeted termination.
-- Graceful-exit waiting dispatches pending messages on the calling STA thread
-  so COM callbacks can finish. Message batches are bounded, and a caller's
-  `WM_QUIT` message is reposted with its original exit code. Caller-owned COM
-  initialization is preserved.
+- Graceful-exit waiting uses `MsgWaitForMultipleObjects` on the owned process
+  handle while dispatching pending messages on the calling STA thread so COM
+  callbacks can finish without fixed polling delays. Message batches are
+  bounded, and a caller's `WM_QUIT` message is reposted with its original exit
+  code. Caller-owned COM initialization is preserved.
+- Excel's configured post-open initialization settle interval (`init_delay`,
+  default 1.5 seconds) overlaps real session work on successful opens and
+  completes any remaining settle budget before `Application.Quit` on quick-exit
+  and rejected-open sessions.
 - A natural exit observed at the grace deadline is retained in the cleanup
   report. The existing grace period and forced-termination rejection remain
   unchanged.

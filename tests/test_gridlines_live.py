@@ -1,6 +1,5 @@
 """Native Excel acceptance for workbook and overlay gridline modes."""
 
-import gc
 from pathlib import Path
 import sys
 import xml.etree.ElementTree as ET
@@ -9,8 +8,7 @@ import zipfile
 from PIL import Image
 import pytest
 
-from xlvbatools import CleanupReport, GridlineOptions, InspectStep, Project
-from xlvbatools.core.session import ExcelSession
+from xlvbatools import GridlineOptions, InspectStep, Project
 
 
 pytestmark = [
@@ -36,26 +34,10 @@ def _boundary_pixels(image, row):
 
 @pytest.mark.parametrize("original_visible", [True, False])
 def test_live_gridlines_respect_formatting_and_restore_the_saved_view(
-    minimal_workbook, tmp_path, original_visible,
+    gridlines_true_workbook, gridlines_false_workbook, tmp_path, original_visible,
 ):
-    with ExcelSession(minimal_workbook, save_on_exit=True) as setup:
-        sheet = setup.wb.Worksheets("Sheet1")
-        sheet.Range("A1:D6").RowHeight = 36
-        sheet.Range("A1:D6").ColumnWidth = 12
-        sheet.Range("A1:D6").Interior.ColorIndex = -4142  # No fill.
-        sheet.Range("A1").Value = "Content"
-        sheet.Range("A2:B2").Merge()
-        sheet.Range("A3:B4").Interior.Color = 40 + 80 * 256 + 120 * 65536
-        border = sheet.Range("A5:D5").Borders(9)  # xlEdgeBottom.
-        border.LineStyle = 1
-        border.Color = 255  # Red cell border must remain visible in off mode.
-        border.Weight = 2
-        setup.excel.ActiveWindow.DisplayGridlines = original_visible
-        border = None
-        sheet = None
-        gc.collect()
-    assert CleanupReport.from_mapping(setup.cleanup_result).is_clean
-    assert _saved_gridlines(minimal_workbook) is original_visible
+    workbook = gridlines_true_workbook if original_visible else gridlines_false_workbook
+    assert _saved_gridlines(workbook) is original_visible
 
     modes = ["forced", "off", "custom", "native"]
     steps = [
@@ -70,10 +52,10 @@ def test_live_gridlines_respect_formatting_and_restore_the_saved_view(
         )
         for mode in modes
     ]
-    result = Project.open(minimal_workbook).workflow(steps, save=True, timeout=120)
+    result = Project.open(workbook).workflow(steps, save=True, timeout=120)
     workflow = result.require_success()
     result.require_clean_shutdown()
-    assert _saved_gridlines(minimal_workbook) is original_visible
+    assert _saved_gridlines(workbook) is original_visible
     images = {}
     try:
         for mode in modes:

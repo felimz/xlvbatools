@@ -42,12 +42,15 @@ import uuid
 import sys
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from xlvbatools._compat import require_windows
+from xlvbatools._compat import IS_WINDOWS, require_windows
 from xlvbatools.core.process import (
-    is_excel_running,
     close_excel_gracefully,
+    close_process_handle,
+    is_excel_running,
     is_process_running,
     kill_process_by_pid,
+    open_process_sync_handle,
+    wait_handle_or_message,
 )
 from xlvbatools.errors import TrustCenterError
 
@@ -55,6 +58,16 @@ if TYPE_CHECKING:
     from xlvbatools.core.watchdog import DialogWatchdog
 
 logger = logging.getLogger(__name__)
+_REAL_IS_PROCESS_RUNNING = is_process_running
+_REAL_TIME = time
+
+_ole32: Any = None
+if IS_WINDOWS:
+    _ole32 = ctypes.WinDLL("ole32")
+    _ole32.CoGetApartmentType.argtypes = [
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)
+    ]
+    _ole32.CoGetApartmentType.restype = ctypes.c_long
 
 
 def _release_dispatch_frames(error: BaseException) -> None:
@@ -185,19 +198,17 @@ class ExcelSession:
         self.phase = "session_start"
         self._com_initialized = False
         self._com_thread_id: Optional[int] = None
+        self._open_completed_at: Optional[float] = None
 
     @staticmethod
     def _thread_has_com_apartment() -> bool:
         """Return whether COM is already initialized on the current thread."""
+        if _ole32 is None:
+            return False
         try:
             apartment_type = ctypes.c_int()
             qualifier = ctypes.c_int()
-            co_get_apartment_type = ctypes.windll.ole32.CoGetApartmentType
-            co_get_apartment_type.argtypes = [
-                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)
-            ]
-            co_get_apartment_type.restype = ctypes.c_long
-            return co_get_apartment_type(
+            return _ole32.CoGetApartmentType(
                 ctypes.byref(apartment_type), ctypes.byref(qualifier)
             ) >= 0
         except Exception:
@@ -262,23 +273,39 @@ class ExcelSession:
             return False
         deadline = time.monotonic() + timeout
         pump_messages = True
-        while is_process_running(self.excel_pid):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                # Exit may race the deadline. Keep this final observation in
-                # the return value instead of losing it to a later PID probe.
-                return not is_process_running(self.excel_pid)
-            if pump_messages:
-                try:
-                    self._pump_shutdown_messages()
-                except Exception as error:
-                    self.cleanup_result.setdefault("details", {})[
-                        "shutdown_message_pump_error"
-                    ] = f"{type(error).__name__}: {error}"
-                    logger.warning(f"Error pumping shutdown messages: {error}")
-                    pump_messages = False
-            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
-        return True
+        use_handle_wait = (
+            IS_WINDOWS
+            and is_process_running is _REAL_IS_PROCESS_RUNNING
+            and time is _REAL_TIME
+        )
+        handle = open_process_sync_handle(self.excel_pid) if use_handle_wait else None
+        try:
+            while is_process_running(self.excel_pid):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    # Exit may race the deadline. Keep this final observation in
+                    # the return value instead of losing it to a later PID probe.
+                    return not is_process_running(self.excel_pid)
+                if pump_messages:
+                    try:
+                        self._pump_shutdown_messages()
+                    except Exception as error:
+                        self.cleanup_result.setdefault("details", {})[
+                            "shutdown_message_pump_error"
+                        ] = f"{type(error).__name__}: {error}"
+                        logger.warning(f"Error pumping shutdown messages: {error}")
+                        pump_messages = False
+                slice_seconds = min(0.1, max(0.0, deadline - time.monotonic()))
+                if handle is not None:
+                    wait_res = wait_handle_or_message(handle, max(1, int(slice_seconds * 1000)))
+                    if wait_res == 0:
+                        return True
+                else:
+                    time.sleep(slice_seconds)
+            return True
+        finally:
+            if handle is not None:
+                close_process_handle(handle)
 
     def __enter__(self):
         import win32com.client
@@ -314,10 +341,14 @@ class ExcelSession:
                 raise RuntimeError("Excel returned an invalid process ID")
             logger.info(f"Spawned Excel process with PID: {self.excel_pid}")
         except Exception as e:
+            _release_dispatch_frames(e)
             try:
                 self.excel.Quit()
+            except Exception:
+                pass
             finally:
                 self.excel = None
+                gc.collect()
                 self._uninitialize_com()
             raise RuntimeError("Could not determine the spawned Excel PID; refusing to start an unscoped watchdog") from e
 
@@ -338,6 +369,7 @@ class ExcelSession:
             self.excel.EnableEvents = self.allow_workbook_events
             self.excel.AskToUpdateLinks = False
             self.excel.AutomationSecurity = 1 if self.allow_macro_execution else 3
+            open_failed = False
             try:
                 self.wb = self.excel.Workbooks.Open(
                     self.workbook_path,
@@ -346,10 +378,18 @@ class ExcelSession:
                     AddToMru=False,
                     IgnoreReadOnlyRecommended=True,
                 )
+                self._open_completed_at = time.monotonic()
+            except Exception:
+                open_failed = True
+                raise
             finally:
-                # Office can still be initializing its services when Open rejects
-                # a workbook. Allow the same settling interval before Quit.
-                time.sleep(self.init_delay)
+                # Office can still be initializing background services when Open
+                # rejects a workbook quickly (VAL-02). Honor full init_delay
+                # immediately on a rejected open; on a successful open, defer
+                # any remaining settle budget until __exit__ so real work
+                # overlaps Office initialization without losing settle safety.
+                if open_failed and self.init_delay > 0:
+                    time.sleep(self.init_delay)
         except Exception:
             self.__exit__(*sys.exc_info())
             raise
@@ -373,7 +413,14 @@ class ExcelSession:
         # until after Workbook.Close/Application.Quit produces misleading
         # 0x800706ba finalizer diagnostics even when cleanup succeeds.
         gc.collect()
-        gc.collect()
+
+        # If the session exited quickly after Workbooks.Open, honor the
+        # remaining post-Open settle interval before tearing down Excel so
+        # Office background services finish initializing cleanly.
+        if self.excel is not None and self._open_completed_at is not None and self.init_delay > 0:
+            remaining_settle = self.init_delay - (time.monotonic() - self._open_completed_at)
+            if remaining_settle > 0:
+                time.sleep(remaining_settle)
 
         # Keep error text, not exception objects: their traceback frames can
         # retain Application/Workbook proxies and prevent Excel from exiting.
@@ -467,7 +514,6 @@ class ExcelSession:
         # ownership but still ask pywin32 to release unused COM libraries.
         # Waiting first can leave Excel alive until the grace deadline even
         # though Workbook.Close and Application.Quit both succeeded.
-        gc.collect()
         gc.collect()
         if self._com_initialized:
             self._uninitialize_com()

@@ -32,6 +32,11 @@ from typing import Any, Mapping
 
 from xlvbatools.core.session import ExcelSession
 from xlvbatools.rendering import GridlineOptions, _coerce_gridlines
+from xlvbatools.workbook._markdown import (
+    get_column_letter as get_column_letter,
+    render_markdown as _render_markdown,
+    sanitize_markdown_cell as sanitize_markdown_cell,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,27 +73,6 @@ EXCEL_ERROR_MAP = {
     -2146826246: "#N/A",
     -2146826288: "#NULL!",
 }
-
-
-def get_column_letter(col_idx: int) -> str:
-    """Convert a 1-based column index to Excel column letter(s)."""
-    result = ""
-    while col_idx > 0:
-        col_idx, remainder = divmod(col_idx - 1, 26)
-        result = chr(65 + remainder) + result
-    return result
-
-
-def sanitize_markdown_cell(text) -> str:
-    """Sanitize text for insertion into a markdown table cell."""
-    if text is None:
-        return ""
-    text_str = str(text)
-    # Escape vertical bars
-    text_str = text_str.replace("|", "\\|")
-    # Replace newlines with <br> to keep table rows on a single line
-    text_str = text_str.replace("\r\n", "<br>").replace("\n", "<br>").replace("\r", "<br>")
-    return text_str
 
 
 def normalize_2d(raw_data, r_count: int, c_count: int) -> list:
@@ -305,11 +289,39 @@ def _capture_window_state(excel, wb, sheet, export_range) -> dict[str, Any]:
 
 
 @contextmanager
+def _temporarily_unhide_sheet(sheet):
+    """Temporarily make a hidden/very-hidden worksheet visible for native capture."""
+    original_visible = int(sheet.Visible)
+    changed = False
+    if original_visible != -1:
+        try:
+            sheet.Visible = -1
+            changed = True
+        except Exception as error:
+            raise ScreenshotRenderError(
+                f"Cannot temporarily unhide worksheet for screenshot capture: {error}",
+                code="screenshot_capture_failed",
+                details={"original_visible": original_visible},
+            ) from error
+    try:
+        yield
+    finally:
+        if changed:
+            try:
+                sheet.Visible = original_visible
+            except Exception:
+                logger.warning("Could not restore hidden worksheet visibility", exc_info=True)
+
+
+@contextmanager
 def _screenshot_gridlines(excel, wb, sheet, options: GridlineOptions):
     """Override only the target sheet's native grid, then restore its view."""
+    previous_sheet_name: str | None = None
     try:
         active_book = str(excel.ActiveWorkbook.Name) == str(wb.Name)
-        active_sheet = active_book and str(excel.ActiveSheet.Name) == str(sheet.Name)
+        if active_book:
+            previous_sheet_name = str(excel.ActiveSheet.Name)
+        active_sheet = active_book and previous_sheet_name == str(sheet.Name)
     except AttributeError:
         active_book = active_sheet = False
     if not active_book:
@@ -326,37 +338,62 @@ def _screenshot_gridlines(excel, wb, sheet, options: GridlineOptions):
         try:
             if options.mode != "native":
                 window.DisplayGridlines = original
+            if previous_sheet_name is not None and not active_sheet:
+                try:
+                    wb.Worksheets(previous_sheet_name).Activate()
+                except Exception:
+                    pass
         finally:
             window = None  # A retained exception traceback must not pin this COM proxy.
 
 
-def _native_image_metrics(image_path: str) -> dict[str, Any]:
-    """Measure source pixels before headers or grid overlays can mask a blank export."""
-    from PIL import Image
-
-    with Image.open(image_path) as image:
-        rgb = image.convert("RGB")
+def _native_image_metrics_from_image(image: Any, *, file_size: int = 0) -> dict[str, Any]:
+    """Measure source pixels in memory before headers or grid overlays are composited."""
+    rgb = image.convert("RGB") if getattr(image, "mode", None) != "RGB" else image
+    owns_rgb = rgb is not image
+    try:
         histogram = rgb.getcolors(maxcolors=4096)
         if histogram is None:
             # RGB has at most 16.7m colors; quantization keeps this bounded for
             # photographic worksheet backgrounds without changing the file.
-            histogram = rgb.quantize(colors=256).convert("RGB").getcolors(256)
+            with rgb.quantize(colors=256) as quantized:
+                with quantized.convert("RGB") as quantized_rgb:
+                    histogram = quantized_rgb.getcolors(256)
         meaningful = 0
         darkest = 255
         for count, color in histogram or []:
-            red, green, blue = color
-            darkest = min(darkest, red, green, blue)
-            if min(color) < 175 or max(color) - min(color) > 35:
-                meaningful += count
+            if isinstance(color, tuple) and len(color) >= 3:
+                red, green, blue = int(color[0]), int(color[1]), int(color[2])
+            else:
+                channel = int(color) if isinstance(color, (int, float)) else 0
+                red = green = blue = channel
+            cmin = min(red, green, blue)
+            cmax = max(red, green, blue)
+            darkest = min(darkest, cmin)
+            if cmin < 175 or cmax - cmin > 35:
+                meaningful += int(count)
         total = rgb.width * rgb.height
         return {
             "width": rgb.width,
             "height": rgb.height,
-            "file_size": os.path.getsize(image_path),
+            "file_size": file_size,
             "meaningful_pixel_count": meaningful,
             "meaningful_pixel_ratio": meaningful / total if total else 0.0,
             "darkest_channel": darkest,
         }
+    finally:
+        if owns_rgb:
+            rgb.close()
+
+
+def _native_image_metrics(image_path: str) -> dict[str, Any]:
+    """Measure source pixels from an image file before headers or overlays."""
+    from PIL import Image
+
+    with Image.open(image_path) as image:
+        return _native_image_metrics_from_image(
+            image, file_size=os.path.getsize(image_path),
+        )
 
 
 def _image_is_implausibly_blank(
@@ -384,8 +421,10 @@ def _range_visible_content_count(export_range, sheet) -> int:
     first_column = int(export_range.Column)
     last_row = first_row + rows - 1
     last_column = first_column + columns - 1
+    shape = top_left = bottom_right = shapes = None
     try:
-        for shape in sheet.Shapes:
+        shapes = sheet.Shapes
+        for shape in shapes:
             if int(getattr(shape, "Visible", -1)) == 0:
                 continue
             top_left = shape.TopLeftCell
@@ -400,6 +439,8 @@ def _range_visible_content_count(export_range, sheet) -> int:
                 count += 1
     except Exception:
         logger.debug("Could not count shapes in screenshot range", exc_info=True)
+    finally:
+        top_left = bottom_right = shape = shapes = None
     return count
 
 
@@ -432,6 +473,9 @@ def _capture_native_range(
     """Validate real worksheet pixels before adding a requested grid overlay."""
     from xlvbatools.workbook._native_capture import capture_native_sheet
 
+    # Cache metadata before capture so a COM disconnect cannot erase diagnostics.
+    sheet_name = str(sheet.Name)
+    range_address = str(export_range.Address)
     attempts: list[dict[str, Any]] = []
     captured = None
     for attempt in range(1, max_render_attempts + 1):
@@ -441,8 +485,7 @@ def _capture_native_range(
                 excel, wb, sheet, export_range,
                 preserve_borders=gridlines.mode in ("forced", "custom"),
             )
-            captured.body.save(candidate, "PNG")
-            metrics = _native_image_metrics(candidate)
+            metrics = _native_image_metrics_from_image(captured.body)
             window = _capture_window_state(excel, wb, sheet, export_range)
             details = {
                 "attempt": attempt, "metrics": metrics, "window": window,
@@ -455,6 +498,7 @@ def _capture_native_range(
                 if rendered.width * rendered.height > 80_000_000:
                     raise ValueError("Screenshot with headings exceeds the output pixel limit")
                 rendered.save(candidate, "PNG")
+            metrics["file_size"] = os.path.getsize(candidate)
             os.replace(candidate, out_path)
             return {
                 "metrics": metrics, "attempts": attempts,
@@ -479,7 +523,6 @@ def _capture_native_range(
         if attempt < max_render_attempts:
             time.sleep(0.2 * attempt)
     has_metrics = any("metrics" in item for item in attempts)
-    sheet_name, range_address = str(sheet.Name), str(export_range.Address)
     excel = wb = sheet = export_range = None
     gc.collect()
     reason = next(
@@ -539,130 +582,143 @@ def export_screenshots(
     )
     with session_context as session:
         excel, wb = session.excel, session.wb
-
-        for sheet_name in sheets:
-            try:
+        used_filenames: set[str] = set()
+        try:
+            for sheet_name in sheets:
+                sheet = ur = export_range = None
                 try:
-                    sheet = wb.Worksheets(sheet_name)
-                except Exception:
-                    logger.warning(f"Worksheet '{sheet_name}' not found in workbook")
-                    results[sheet_name] = "Not found"
-                    continue
-                if not _worksheet_is_renderable(sheet, include_hidden_sheets):
-                    logger.info(f"Skipping hidden worksheet '{sheet_name}'")
-                    results[sheet_name] = "Hidden (skipped)"
-                    continue
-
-                # Resolve range with fallback (D8)
-                if custom_range:
                     try:
-                        ur = sheet.Range(custom_range)
-                    except Exception as e:
-                        logger.warning(
-                            f"Custom range '{custom_range}' is invalid on sheet "
-                            f"'{sheet_name}'. Falling back to UsedRange. Error: {e}"
-                        )
+                        sheet = wb.Worksheets(sheet_name)
+                    except Exception:
+                        logger.warning(f"Worksheet '{sheet_name}' not found in workbook")
+                        results[sheet_name] = "Not found"
+                        continue
+                    if not _worksheet_is_renderable(sheet, include_hidden_sheets):
+                        logger.info(f"Skipping hidden worksheet '{sheet_name}'")
+                        results[sheet_name] = "Hidden (skipped)"
+                        continue
+
+                    # Resolve range with fallback (D8)
+                    if custom_range:
+                        try:
+                            ur = sheet.Range(custom_range)
+                        except Exception as e:
+                            logger.warning(
+                                f"Custom range '{custom_range}' is invalid on sheet "
+                                f"'{sheet_name}'. Falling back to UsedRange. Error: {e}"
+                            )
+                            ur = sheet.UsedRange
+                    else:
                         ur = sheet.UsedRange
-                else:
-                    ur = sheet.UsedRange
 
-                r_start = ur.Row
-                c_start = ur.Column
-                r_count = ur.Rows.Count
-                c_count = ur.Columns.Count
+                    r_start = ur.Row
+                    c_start = ur.Column
+                    r_count = ur.Rows.Count
+                    c_count = ur.Columns.Count
 
-                if r_count == 0 or c_count == 0 or (
-                    r_count == 1 and c_count == 1 and ur.Value is None
-                ):
-                    logger.warning(f"Worksheet '{sheet_name}' is empty")
-                    results[sheet_name] = "Empty"
-                    continue
+                    if r_count == 0 or c_count == 0 or (
+                        r_count == 1 and c_count == 1 and ur.Value is None
+                    ):
+                        logger.warning(f"Worksheet '{sheet_name}' is empty")
+                        results[sheet_name] = "Empty"
+                        continue
 
-                r_end = r_start + r_count - 1
-                c_end = c_start + c_count - 1
+                    r_end = r_start + r_count - 1
+                    c_end = c_start + c_count - 1
 
-                logger.info(f"Rendering original range '{sheet_name}'!{ur.Address}")
+                    logger.info(f"Rendering original range '{sheet_name}'!{ur.Address}")
 
-                range_width = float(ur.Width)
-                range_height = float(ur.Height)
-                # Check the aggregate COM properties before enumerating every
-                # row/column; a 70k-row range must fail in O(1), not after 70k
-                # cross-process Height calls.
-                pixel_scale = dpi / 72.0
-                estimated_width = round(range_width * pixel_scale)
-                estimated_height = round(range_height * pixel_scale)
-                estimated_pixels = estimated_width * estimated_height
-                max_native_axis_pixels = 32767
-                max_native_pixels = 80_000_000
-                if (estimated_width > max_native_axis_pixels or
-                        estimated_height > max_native_axis_pixels or
-                        estimated_pixels > max_native_pixels):
-                    raise ValueError(
-                        f"Range {ur.Address} is too large for excel_native "
-                        f"rendering (estimated {estimated_width} x "
-                        f"{estimated_height} pixels at {dpi} DPI); "
-                        "request a smaller range"
+                    range_width = float(ur.Width)
+                    range_height = float(ur.Height)
+                    pixel_scale = dpi / 72.0
+                    estimated_width = round(range_width * pixel_scale)
+                    estimated_height = round(range_height * pixel_scale)
+                    estimated_pixels = estimated_width * estimated_height
+                    max_native_axis_pixels = 32767
+                    max_native_pixels = 80_000_000
+                    if (estimated_width > max_native_axis_pixels or
+                            estimated_height > max_native_axis_pixels or
+                            estimated_pixels > max_native_pixels):
+                        raise ValueError(
+                            f"Range {ur.Address} is too large for excel_native "
+                            f"rendering (estimated {estimated_width} x "
+                            f"{estimated_height} pixels at {dpi} DPI); "
+                            "request a smaller range"
+                        )
+
+                    export_range = sheet.Range(
+                        sheet.Cells(r_start, c_start),
+                        sheet.Cells(r_end, c_end),
                     )
 
-                export_range = sheet.Range(
-                    sheet.Cells(r_start, c_start),
-                    sheet.Cells(r_end, c_end),
-                )
+                    # Build Windows-safe output filename (D7 — custom range in filename)
+                    safe_sheet = "".join(
+                        "_" if ch in '<>:"/\\|?*' or ord(ch) < 32 else ch
+                        for ch in sheet_name.lower().replace(" ", "_")
+                    ).rstrip(". ") or "sheet"
+                    if custom_range:
+                        range_clean = str(ur.Address).replace(":", "_").replace("$", "")
+                        base_name = f"{safe_sheet}_zoom_{range_clean}"
+                    else:
+                        base_name = f"{safe_sheet}_screenshot"
+                    filename = f"{base_name}.png"
+                    suffix_idx = 2
+                    while filename.casefold() in used_filenames:
+                        filename = f"{base_name}_{suffix_idx}.png"
+                        suffix_idx += 1
+                    used_filenames.add(filename.casefold())
+                    out_path = os.path.abspath(os.path.join(output_dir, filename))
 
-                # Build output filename (D7 — custom range in filename)
-                if custom_range:
-                    range_clean = str(ur.Address).replace(":", "_").replace("$", "")
-                    filename = f"{sheet_name.lower().replace(' ', '_')}_zoom_{range_clean}.png"
-                else:
-                    filename = f"{sheet_name.lower().replace(' ', '_')}_screenshot.png"
-                out_path = os.path.abspath(os.path.join(output_dir, filename))
-
-                range_visible_items = _range_visible_content_count(
-                    export_range, sheet,
-                )
-                expected_items = max(
-                    range_visible_items,
-                    int(expected_visible_content.get(sheet_name, 0))
-                    if expected_visible_content is not None else 0,
-                )
-                with _screenshot_gridlines(excel, wb, sheet, options) as original_gridlines:
-                    capture_diagnostics = _capture_native_range(
-                        excel,
-                        wb,
-                        sheet,
-                        export_range,
-                        out_path,
-                        range_width=range_width,
-                        range_height=range_height,
-                        expected_visible_items=expected_items,
-                        gridlines=options, include_headers=include_headers,
+                    range_visible_items = _range_visible_content_count(
+                        export_range, sheet,
                     )
-                capture_diagnostics["gridlines"] = options.to_dict()
-                capture_diagnostics["native_gridlines_original"] = original_gridlines
-                capture_diagnostics["include_headers"] = include_headers
-                if diagnostics is not None:
-                    diagnostics[sheet_name] = capture_diagnostics
+                    expected_items = max(
+                        range_visible_items,
+                        int(expected_visible_content.get(sheet_name, 0))
+                        if expected_visible_content is not None else 0,
+                    )
+                    with _temporarily_unhide_sheet(sheet):
+                        with _screenshot_gridlines(excel, wb, sheet, options) as original_gridlines:
+                            capture_diagnostics = _capture_native_range(
+                                excel,
+                                wb,
+                                sheet,
+                                export_range,
+                                out_path,
+                                range_width=range_width,
+                                range_height=range_height,
+                                expected_visible_items=expected_items,
+                                gridlines=options, include_headers=include_headers,
+                            )
+                    capture_diagnostics["gridlines"] = options.to_dict()
+                    capture_diagnostics["native_gridlines_original"] = original_gridlines
+                    capture_diagnostics["include_headers"] = include_headers
+                    if diagnostics is not None:
+                        diagnostics[sheet_name] = capture_diagnostics
 
-                logger.info(f"Saved sheet '{sheet_name}' screenshot to {out_path}")
-                results[sheet_name] = out_path
+                    logger.info(f"Saved sheet '{sheet_name}' screenshot to {out_path}")
+                    results[sheet_name] = out_path
 
-            except ScreenshotRenderError as error:
-                if diagnostics is not None:
-                    diagnostics[sheet_name] = {
-                        "success": False,
-                        "code": error.code,
-                        "message": str(error),
-                        "details": error.details,
-                    }
-                if not continue_on_render_error:
-                    excel = wb = sheet = ur = export_range = None
-                    gc.collect()
-                    raise
-                results[sheet_name] = f"Error: {error}"
-                logger.error(f"Screenshot failed for {sheet_name}: {error}")
-            except Exception as e:
-                results[sheet_name] = f"Error: {e}"
-                logger.error(f"Screenshot failed for {sheet_name}: {e}")
+                except ScreenshotRenderError as error:
+                    if diagnostics is not None:
+                        diagnostics[sheet_name] = {
+                            "success": False,
+                            "code": error.code,
+                            "message": str(error),
+                            "details": error.details,
+                        }
+                    if not continue_on_render_error:
+                        raise
+                    results[sheet_name] = f"Error: {error}"
+                    logger.error(f"Screenshot failed for {sheet_name}: {error}")
+                except Exception as e:
+                    results[sheet_name] = f"Error: {e}"
+                    logger.error(f"Screenshot failed for {sheet_name}: {e}")
+                finally:
+                    export_range = ur = sheet = None
+        finally:
+            excel = wb = None
+            gc.collect()
 
     return results
 
@@ -729,11 +785,13 @@ def _largest_matching_font_span(
     maximum: int,
     signature: tuple[tuple[str, Any], ...],
 ) -> int:
-    """Find a maximal uniform run using logarithmic COM span probes."""
+    """Find a maximal uniform run using a full-span fast path and binary search."""
     if maximum <= 1:
         return 1
+    if _rich_text_font_signature(cell, start, maximum) == signature:
+        return maximum
     low = 1
-    high = maximum
+    high = maximum - 1
     while low < high:
         candidate = (low + high + 1) // 2
         if _rich_text_font_signature(cell, start, candidate) == signature:
@@ -1073,6 +1131,8 @@ def _inspect_workbook_in_process(
         result["phase"] = "complete"
     except Exception as error:
         result["success"] = False
+        if result["phase"] == "session_start":
+            result["phase"] = session.phase
         result["primary_error"] = str(error)
         result["error"] = {
             "code": getattr(error, "code", "inspection_failed"),
@@ -1085,7 +1145,28 @@ def _inspect_workbook_in_process(
             [event.to_dict() for event in session.watchdog.events]
             if session.watchdog is not None else []
         )
-        result["cleanup"] = dict(session.cleanup_result)
+        cleanup = dict(session.cleanup_result)
+        result["cleanup"] = cleanup
+        if cleanup.get("workbook_close_error") and result["success"]:
+            result["success"] = False
+            result["phase"] = "workbook_close"
+            result["primary_error"] = str(cleanup["workbook_close_error"])
+            result["error"] = {
+                "code": "workbook_close_failed",
+                "message": str(cleanup["workbook_close_error"]),
+            }
+        if cleanup.get("still_running"):
+            cleanup_msg = f"Owned Excel PID {session.excel_pid} remained running after cleanup"
+            if result["success"]:
+                result["success"] = False
+                result["phase"] = "cleanup"
+                result["primary_error"] = cleanup_msg
+                result["error"] = {
+                    "code": "cleanup_failed",
+                    "message": cleanup_msg,
+                }
+            else:
+                result["success"] = False
     return result
 
 
@@ -1191,146 +1272,3 @@ def inspect_workbook(
         "include_headers": include_headers,
     }
     return execute_worker_request("inspect", request, timeout=timeout_seconds)
-
-
-# ── Markdown Report Generation (D6) ──
-
-
-def _render_markdown(dump_data: dict, max_rows: int) -> str:
-    """
-    Render dump data as a rich, agent-readable Markdown document.
-
-    Includes metadata, named ranges with scope, per-sheet grids with
-    row/column headers, error highlights, formula annotations, shapes tables,
-    and a separate formula listing.
-    """
-    lines = []
-    metadata = dump_data.get("metadata", {})
-    lines.append(f"# Workbook Data Dump: {metadata.get('workbook', '?')}")
-    lines.append(f"- **Generated At**: {metadata.get('timestamp', '?')}")
-    lines.append("- **Sheets Processed**: " + ", ".join(metadata.get("sheets_processed", [])))
-    lines.append("\n---\n")
-
-    # Named Ranges (D5 — with scope)
-    nr = dump_data.get("named_ranges", {})
-    if nr:
-        lines.append("## Named Ranges")
-        lines.append("| Name | Scope | Refers To | Evaluated Value |")
-        lines.append("|---|---|---|---|")
-        for name, info in sorted(nr.items()):
-            ref = info.get("refers_to") or ""
-            scope = info.get("scope") or "Workbook"
-            val = str(info.get("value")) if info.get("value") is not None else ""
-            if info.get("error"):
-                val = f"**❌ {info['error']}**"
-            lines.append(f"| {name} | {scope} | `{ref}` | {val} |")
-        lines.append("\n---\n")
-
-    # Per-sheet data
-    for sheet_name, sheet_data in dump_data.get("sheets", {}).items():
-        lines.append(f"## Sheet: {sheet_name}")
-
-        if "error" in sheet_data:
-            lines.append(f"**Error**: {sheet_data['error']}\n")
-            continue
-
-        bounds = sheet_data.get("bounds", {})
-        cells = sheet_data.get("cells", {})
-
-        if bounds.get("r_count", 0) == 0:
-            lines.append("*(This sheet is empty)*\n")
-            continue
-
-        lines.append(f"- **Used Range**: {bounds.get('address', '?')} "
-                      f"({bounds.get('r_count', 0)} rows, {bounds.get('c_count', 0)} columns)")
-        lines.append(f"- **Total Non-Empty Cells**: {len(cells)}")
-
-        # Error summary (D3)
-        errors = sheet_data.get("errors_found", [])
-        if errors:
-            lines.append(f"- **🚨 Errors Detected**: **{len(errors)} cells contain errors**")
-            lines.append("")
-            lines.append("### 🚨 Cell Errors Detected")
-            lines.append("| Cell | Value | Formula |")
-            lines.append("|---|---|---|")
-            for addr in sorted(errors):
-                info = cells.get(addr, {})
-                form_str = f"`{info.get('formula', '')}`" if info.get("formula") else ""
-                lines.append(f"| {addr} | **❌ {info.get('error_type', '?')}** | {form_str} |")
-            lines.append("")
-        else:
-            lines.append("")
-
-        # Shapes / interactive controls
-        shapes = sheet_data.get("shapes", [])
-        if shapes:
-            lines.append("### 🎛️ Interactive Controls & Buttons")
-            lines.append("| Shape Name | Type | Label / Text | Text Accessor | Linked Macro (OnAction) | Linked Cell |")
-            lines.append("|---|---|---|---|---|---|")
-            for shape in shapes:
-                lines.append(
-                    f"| {shape['name']} | {shape['type']} | {shape['text']} "
-                    f"| `{shape.get('text_accessor', '')}` "
-                    f"| `{shape['on_action']}` | `{shape['linked_cell']}` |"
-                )
-            lines.append("")
-
-        # Grid table with row/column headers
-        r_start = bounds.get("r_start", 1)
-        c_start = bounds.get("c_start", 1)
-        r_count = bounds.get("r_count", 0)
-        c_count = bounds.get("c_count", 0)
-
-        if r_count <= max_rows:
-            grid = [["" for _ in range(c_count)] for _ in range(r_count)]
-            formulas_in_grid = {}
-
-            for addr, cell in cells.items():
-                r_idx = cell["row"] - r_start
-                c_idx = cell["col"] - c_start
-
-                text = cell.get("text", "")
-                if cell.get("is_error"):
-                    grid[r_idx][c_idx] = f"**❌ {cell['error_type']}**"
-                elif cell.get("formula"):
-                    formulas_in_grid[addr] = cell["formula"]
-                    # Mark cell with asterisk to indicate formula
-                    grid[r_idx][c_idx] = f"*{sanitize_markdown_cell(text)}*"
-                else:
-                    grid[r_idx][c_idx] = sanitize_markdown_cell(text)
-
-            # Render Markdown table with row/column headers
-            headers = [""] + [get_column_letter(c) for c in range(c_start, c_start + c_count)]
-            lines.append("| " + " | ".join(headers) + " |")
-            lines.append("| " + " | ".join(["---"] * len(headers)) + " |")
-
-            for r in range(r_count):
-                row_label = str(r_start + r)
-                row_cells = [row_label] + grid[r]
-                lines.append("| " + " | ".join(row_cells) + " |")
-
-            lines.append("\n*Note: Italicized cells contain formulas.*\n")
-        else:
-            lines.append(
-                f"*(Grid table omitted because row count {r_count} "
-                f"exceeds maximum limit of {max_rows})*\n"
-            )
-
-        # Separate formula listing
-        formula_cells = {addr: info for addr, info in cells.items() if info.get("formula")}
-        if formula_cells:
-            lines.append(f"### Formulas in '{sheet_name}'")
-            lines.append("| Cell | Value | Formula |")
-            lines.append("|---|---|---|")
-            for addr in sorted(formula_cells.keys()):
-                info = formula_cells[addr]
-                val_str = sanitize_markdown_cell(info.get("text", ""))
-                form_str = f"`{info['formula']}`"
-                lines.append(f"| {addr} | {val_str} | {form_str} |")
-            lines.append("")
-        else:
-            lines.append("*(No formulas found in this sheet)*\n")
-
-        lines.append("\n---\n")
-
-    return "\n".join(lines)

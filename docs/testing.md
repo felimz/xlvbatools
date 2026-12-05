@@ -31,8 +31,9 @@ transcript and `TEST_RUNNER_EXIT_CODE` even if the terminal disconnects.
 | Unit | `unit` | Isolated in-process behavior | `.venv\Scripts\python.exe -m pytest -m unit` |
 | Offline integration | `integration` | Multi-component and worker-protocol behavior without Excel | `.venv\Scripts\python.exe -m pytest -m integration` |
 | Excel smoke | `excel and smoke` | Short public-API and worker lifecycle checks | `.venv\Scripts\python.exe scripts/test.py excel-smoke` |
-| Excel acceptance | `excel and not stress` | Disposable live-workbook behavior, dialogs, screenshots, and cleanup | `.venv\Scripts\python.exe scripts/test.py excel` |
-| Excel stress | `excel and stress` | Sequential native-session replay plus repeated operations in one long-lived parent interpreter | `.venv\Scripts\python.exe scripts/test.py stress` |
+| Excel acceptance | `excel and not stress` | Disposable live-workbook behavior, dialogs, screenshots, and cleanup | `.venv\Scripts\python.exe scripts/test.py excel --workers 3` |
+| Excel stress | `excel and stress` | Sequential native-session replay plus repeated operations in one long-lived parent interpreter | `.venv\Scripts\python.exe scripts/test.py stress --workers 3` |
+| Excel combined | `excel` | Combined live Excel acceptance and stress tiers with shared batched fixtures | `.venv\Scripts\python.exe scripts/test.py excel-all --workers 3` |
 | Distribution | `distribution` | PEP 517 wheel install and use in a fresh consumer environment | `.venv\Scripts\python.exe scripts/test.py distribution` |
 | External acceptance | `external` | An explicitly supplied downstream workbook | See below |
 
@@ -93,11 +94,17 @@ Use the default suite for iteration and coverage:
   --cov=xlvbatools --cov-report=term-missing --cov-fail-under=60
 ```
 
-Before release, run Ruff and mypy, then the default, distribution, Excel
-acceptance, and stress tiers separately. Keeping separate commands makes a
-failure's ownership and runtime obvious. Run external acceptance in the
-downstream repository or with an explicitly supplied disposable workbook;
-never make it an implicit upstream release dependency.
+Before release, run Ruff and full-package mypy (`mypy src/xlvbatools`), then the
+default, distribution, Excel acceptance, and stress tiers — or run the tracked
+parallel release qualification harness (`scripts/qualify.py`), which overlaps
+static checks, Python 3.11–3.15 wheel/sdist verification, and bounded parallel
+Excel lanes. Use `--workers 3` on `scripts/test.py` to pre-build disposable
+Excel fixtures once and partition desktop-UI screenshot tests into one serial
+lane alongside parallel headless lanes. Use `--profile release` for a fast
+pre-release stress pass (`10`/`5`/`5` iterations) or the default `--profile
+soak` (`50`/`25`/`10` iterations) for full endurance qualification. Run external
+acceptance in the downstream repository or with an explicitly supplied
+disposable workbook; never make it an implicit upstream release dependency.
 
 Live tests own only the worker and Excel PIDs they create. A passing live tier
 must also contain no native finalizer diagnostics and leave no owned process

@@ -39,7 +39,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import List, Optional, Callable
+from typing import Any, Callable, List, Optional
 
 from xlvbatools._compat import IS_WINDOWS
 
@@ -72,6 +72,13 @@ def _normalize_button_text(text: str) -> str:
 # ===================================================================
 #  Win32 API Wrappers (ctypes -- no pywin32 dependency for the watchdog)
 # ===================================================================
+
+user32: Any = None
+HWND: Any = None
+BOOL: Any = None
+LPARAM: Any = None
+EnumWindowsProc: Any = None
+EnumChildProc: Any = None
 
 if IS_WINDOWS:
     user32 = ctypes.windll.user32
@@ -112,10 +119,6 @@ if IS_WINDOWS:
         HWND, ctypes.POINTER(ctypes.wintypes.DWORD),
     ]
     user32.GetWindowThreadProcessId.restype = ctypes.wintypes.DWORD
-else:
-    user32 = None
-    HWND = BOOL = LPARAM = None
-    EnumWindowsProc = EnumChildProc = None
 
 
 def _get_window_text(hwnd: int) -> str:
@@ -172,7 +175,6 @@ def _normalize_text(text: str) -> str:
 
 def _click_button(hwnd: int) -> bool:
     """Click a button control with bounded synchronous message handling."""
-    import ctypes
     result = ctypes.c_size_t(0)
     sent = user32.SendMessageTimeoutW(
         hwnd,
@@ -213,8 +215,8 @@ def _hide_window(hwnd: int) -> None:
 
 def _wait_for_window_to_hide(hwnd: int, timeout: float = 0.5) -> bool:
     """Confirm that a dismissed window became hidden or was destroyed."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         if not _is_window(hwnd) or not _is_window_visible(hwnd):
             return True
         time.sleep(0.025)
@@ -281,15 +283,16 @@ def _populate_compile_location(vbe, wb, result: dict) -> None:
                 count = int(components.Count)
             except Exception:
                 count = 0
-            for index in range(1, count + 1):
-                try:
-                    component = components.Item(index)
-                    component_module = component.CodeModule
-                    component_pane = component_module.CodePane
-                    if component_pane is not None:
-                        panes.append(component_pane)
-                except Exception:
-                    continue
+            if components is not None:
+                for index in range(1, count + 1):
+                    try:
+                        component = components.Item(index)
+                        component_module = component.CodeModule
+                        component_pane = component_module.CodePane
+                        if component_pane is not None:
+                            panes.append(component_pane)
+                    except Exception:
+                        continue
 
         for pane in panes:
             try:
@@ -340,33 +343,45 @@ def _populate_static_compile_location(wb, result: dict) -> None:
         VBAModuleSource,
         build_project_index,
     )
-    from xlvbatools.analysis.rules import run_all_rules
+    from xlvbatools.analysis.rules import check_undeclared_variables
     from xlvbatools.vba.manifest import get_type_info
 
-    modules = []
-    sources = []
-    for component in wb.VBProject.VBComponents:
-        try:
-            module = component.CodeModule
-            count = module.CountOfLines
-            code = module.Lines(1, count) if count else ""
-            lines = code.splitlines(keepends=True)
-            modules.append((component.Name, module, count, lines))
-            type_info = get_type_info(component.Type)
-            sources.append(
-                VBAModuleSource.create(
-                    name=component.Name,
-                    rel_path=f"{type_info['dir']}/{component.Name}{type_info['ext']}",
-                    module_kind=type_info["name"],
-                    lines=lines,
+    # Extract plain Python lines and release all VBE proxies before static analysis.
+    modules: list[tuple[str, list[str]]] = []
+    sources: list[VBAModuleSource] = []
+    vb_components = None
+    component = None
+    module = None
+    try:
+        vb_components = wb.VBProject.VBComponents
+        for component in vb_components:
+            try:
+                module = component.CodeModule
+                count = module.CountOfLines
+                code = module.Lines(1, count) if count else ""
+                lines = code.splitlines(keepends=True)
+                modules.append((component.Name, lines))
+                type_info = get_type_info(component.Type)
+                sources.append(
+                    VBAModuleSource.create(
+                        name=component.Name,
+                        rel_path=f"{type_info['dir']}/{component.Name}{type_info['ext']}",
+                        module_kind=type_info["name"],
+                        lines=lines,
+                    )
                 )
-            )
-        except Exception:
-            continue
+            except Exception:
+                continue
+    finally:
+        module = None
+        component = None
+        vb_components = None
+        gc.collect()
 
     project_index = build_project_index(sources)
-    for component_name, module, count, lines in modules:
+    for component_name, lines in modules:
         try:
+            count = len(lines)
             if not count:
                 continue
             source = next(
@@ -377,7 +392,7 @@ def _populate_static_compile_location(wb, result: dict) -> None:
                 None,
             )
             rel_path = source.rel_path if source is not None else component_name
-            issues = run_all_rules(
+            issues = check_undeclared_variables(
                 rel_path,
                 lines,
                 project_index=project_index,
@@ -386,9 +401,9 @@ def _populate_static_compile_location(wb, result: dict) -> None:
                 (item for item in issues if item.rule_id == "UV001" and item.severity == "ERROR"),
                 None,
             )
-            if issue is None:
+            if issue is None or not (1 <= issue.line_num <= count):
                 continue
-            line_text = module.Lines(issue.line_num, 1)
+            line_text = lines[issue.line_num - 1].rstrip("\r\n")
             match = re.search(r"Undeclared variable '([^']+)'", issue.message)
             column = 1
             if match:
@@ -401,7 +416,7 @@ def _populate_static_compile_location(wb, result: dict) -> None:
             start = max(1, issue.line_num - 5)
             end = min(count, issue.line_num + 5)
             result["error_context"] = [
-                f"{'>>> ' if line == issue.line_num else '    '}{line:4d}: {module.Lines(line, 1)}"
+                f"{'>>> ' if line == issue.line_num else '    '}{line:4d}: {lines[line - 1].rstrip(chr(10)).rstrip(chr(13))}"
                 for line in range(start, end + 1)
             ]
             return
@@ -470,8 +485,8 @@ def _wait_for_dialog_destruction(events: list, timeout: float = 0.75) -> None:
     handles = {int(event.hwnd) for event in events if event.hwnd}
     if not handles:
         return
-    deadline = time.time() + timeout
-    while time.time() < deadline and any(
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and any(
         _is_window(hwnd) and _is_window_visible(hwnd) for hwnd in handles
     ):
         time.sleep(0.025)
@@ -696,16 +711,17 @@ class DialogWatchdog:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
-        logger.debug(f"Dialog watchdog stopped ({len(self._events)} events)")
-        return self.events
+        events = self.events
+        logger.debug(f"Dialog watchdog stopped ({len(events)} events)")
+        return events
 
     def _poll_loop(self):
         """Main polling loop -- runs on background thread."""
-        start_time = time.time()
+        start_time = time.monotonic()
 
         while not self._stop_event.is_set():
             # Timeout guard
-            if time.time() - start_time > self.timeout:
+            if time.monotonic() - start_time > self.timeout:
                 logger.warning(f"Dialog watchdog timed out after {self.timeout}s")
                 break
 
@@ -726,16 +742,21 @@ class DialogWatchdog:
             try:
                 if not _is_window_visible(hwnd):
                     return True
-                cls = _get_window_class(hwnd)
                 if self.target_pid is not None:
                     _, pid = _get_window_pid(hwnd)
                     if pid != self.target_pid:
                         return True
+                cls = _get_window_class(hwnd)
                 title = _get_window_text(hwnd)
                 if self.hide_vbe_main_window and _is_vbe_main_window(title, cls):
                     vbe_hwnds.append(hwnd)
                     return True
-                if cls == DIALOG_CLASS and self._is_excel_dialog(title):
+                # When PID-scoped, every visible #32770 modal dialog owned by
+                # our Excel process can block COM (including custom MsgBox
+                # titles and localized Office dialogs).
+                if cls == DIALOG_CLASS and (
+                    self.target_pid is not None or self._is_excel_dialog(title)
+                ):
                     visible_dialog_hwnds.add(hwnd)
                     if hwnd not in self._seen_hwnds:
                         dialog_hwnds.append(hwnd)
@@ -970,8 +991,8 @@ def _activate_target_project(excel, wb, vbe, result: dict) -> bool:
         except Exception as error:
             activation_errors.append(f"ActiveCodePane assignment: {error}")
 
-        deadline = time.time() + 1.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
             _hide_vbe_ui(excel)
             try:
                 active_project = vbe.ActiveVBProject
@@ -1039,17 +1060,20 @@ def compile_test_with_watchdog(excel, wb, watchdog: Optional[DialogWatchdog] = N
         - error_context: list of str (surrounding code lines)
     """
     own_watchdog = watchdog is None
-    if own_watchdog:
+    active_watchdog: DialogWatchdog
+    if watchdog is None:
         _, target_pid = _get_window_pid(excel.Hwnd)
-        watchdog = DialogWatchdog(
+        active_watchdog = DialogWatchdog(
             poll_interval=0.2,
             timeout=30.0,
             target_pid=target_pid,
             hide_vbe_main_window=True,
         )
-        watchdog.start()
+        active_watchdog.start()
+    else:
+        active_watchdog = watchdog
 
-    result = {
+    result: dict[str, Any] = {
         "success": True,
         "already_compiled": False,
         "errors": [],
@@ -1104,7 +1128,7 @@ def compile_test_with_watchdog(excel, wb, watchdog: Optional[DialogWatchdog] = N
             result["compile_verified"] = True
             return result
 
-        pre_sequence = max((event.sequence for event in watchdog.events), default=0)
+        pre_sequence = max((event.sequence for event in active_watchdog.events), default=0)
         _hide_vbe_ui(excel)
         execute_error = None
         try:
@@ -1114,17 +1138,24 @@ def compile_test_with_watchdog(excel, wb, watchdog: Optional[DialogWatchdog] = N
             execute_error = error
         _hide_vbe_ui(excel)
 
-        deadline = time.time() + 1.0
+        deadline = time.monotonic() + 1.0
         new_error_events = []
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             _hide_vbe_ui(excel)
             new_error_events = [
-                event for event in watchdog.events
+                event for event in active_watchdog.events
                 if event.sequence > pre_sequence and event.dialog_type in
                 ("compile_error", "runtime_error", "vb_error")
             ]
             if new_error_events:
                 break
+            # A valid synchronous compile disables control 578 immediately;
+            # exit early instead of burning the full 1.0s error-capture window.
+            try:
+                if execute_error is None and not bool(compile_btn.Enabled):
+                    break
+            except Exception:
+                pass
             time.sleep(0.05)
         _wait_for_dialog_destruction(new_error_events)
 
@@ -1225,6 +1256,6 @@ def compile_test_with_watchdog(excel, wb, watchdog: Optional[DialogWatchdog] = N
         gc.collect()
         gc.collect()
         if own_watchdog:
-            watchdog.stop()
+            active_watchdog.stop()
 
     return result

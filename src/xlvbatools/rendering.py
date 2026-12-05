@@ -77,8 +77,14 @@ def _coerce_gridlines(value: Any) -> GridlineOptions:
 
 
 def _paint_gridlines(
-    image, x_bounds, y_bounds, options, native_color, native_width, protected_edges=(),
-):
+    image: Any,
+    x_bounds: list[int],
+    y_bounds: list[int],
+    options: GridlineOptions,
+    native_color: str,
+    native_width: int,
+    protected_edges: tuple[tuple[str, int, int, int], ...] = (),
+) -> None:
     """Paint at measured native cell edges, compositing intersections once."""
     if options.mode not in ("forced", "custom") or options.opacity == 0:
         return
@@ -90,7 +96,7 @@ def _paint_gridlines(
     with Image.new("RGBA", image.size, (0, 0, 0, 0)) as overlay:
         draw = ImageDraw.Draw(overlay)
 
-        def stroke(x1, y1, x2, y2):
+        def stroke(x1: int, y1: int, x2: int, y2: int) -> None:
             if options.style == "solid":
                 draw.line((x1, y1, x2, y2), fill=rgba, width=width)
                 return
@@ -116,6 +122,7 @@ def _paint_gridlines(
             else:
                 rectangle = (start, edge - width + 1, end - 1, edge + width - 1)
             draw.rectangle(rectangle, fill=(0, 0, 0, 0))
-        painted = Image.alpha_composite(image.convert("RGBA"), overlay)
-        image.paste(painted.convert(image.mode))
-        painted.close()
+        with image.convert("RGBA") as base_rgba:
+            with Image.alpha_composite(base_rgba, overlay) as painted:
+                with painted.convert(image.mode) as converted:
+                    image.paste(converted)

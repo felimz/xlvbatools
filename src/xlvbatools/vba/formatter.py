@@ -14,19 +14,23 @@ Usage:
 import logging
 import os
 import re
+import tempfile
 
-from xlvbatools.analysis.rules import _strip_trailing_comment
+from xlvbatools.analysis.rules import _split_colon_statements, _strip_trailing_comment
+from xlvbatools.vba._io import read_vba_text
 from xlvbatools.vba.constants import VBE_ATTRIBUTE_RE, designer_preamble_length
 
 logger = logging.getLogger(__name__)
 
 # Patterns that increase indent (next line)
 _INDENT_INCREASE = re.compile(
-    r"^(Public\s+|Private\s+|Friend\s+)?"
+    r"^(Public\s+|Private\s+|Friend\s+)?(?:Static\s+)?"
     r"(Sub|Function|Property\s+(Get|Let|Set))\s+",
     re.IGNORECASE,
 )
+_IF_START = re.compile(r"^If\b", re.IGNORECASE)
 _IF_THEN_BLOCK = re.compile(r"^If\b.*\bThen\s*$", re.IGNORECASE)
+_THEN_END = re.compile(r"\bThen\s*$", re.IGNORECASE)
 _ELSE = re.compile(r"^(Else|ElseIf)\b", re.IGNORECASE)
 _SELECT_CASE = re.compile(r"^Select\s+Case\b", re.IGNORECASE)
 _CASE = re.compile(r"^Case\b", re.IGNORECASE)
@@ -36,6 +40,7 @@ _WHILE_LOOP = re.compile(r"^While\b", re.IGNORECASE)
 _WITH_BLOCK = re.compile(r"^With\b", re.IGNORECASE)
 _TYPE_BLOCK = re.compile(r"^(Public\s+|Private\s+)?Type\s+", re.IGNORECASE)
 _ENUM_BLOCK = re.compile(r"^(Public\s+|Private\s+)?Enum\s+", re.IGNORECASE)
+_PROC_END = re.compile(r"^End\s+(Sub|Function|Property)\b", re.IGNORECASE)
 
 # Patterns that decrease indent (current line)
 _INDENT_DECREASE = re.compile(
@@ -43,6 +48,43 @@ _INDENT_DECREASE = re.compile(
     r"Next\b|Loop\b|Wend\b)",
     re.IGNORECASE,
 )
+
+
+def _line_indent_delta(code_line: str) -> int:
+    """Compute net indent change from statements on one non-continuation line."""
+    statements = [s.strip() for s in _split_colon_statements(code_line) if s.strip()]
+    if len(statements) <= 1:
+        stmt = statements[0] if statements else code_line
+        if (
+            _INDENT_INCREASE.match(stmt)
+            or _IF_THEN_BLOCK.match(stmt)
+            or _SELECT_CASE.match(stmt)
+            or _FOR_LOOP.match(stmt)
+            or _DO_LOOP.match(stmt)
+            or _WHILE_LOOP.match(stmt)
+            or _WITH_BLOCK.match(stmt)
+            or _TYPE_BLOCK.match(stmt)
+            or _ENUM_BLOCK.match(stmt)
+        ):
+            return 1
+        return 0
+    delta = 0
+    for idx, stmt in enumerate(statements):
+        if (
+            _INDENT_INCREASE.match(stmt)
+            or _IF_THEN_BLOCK.match(stmt)
+            or _SELECT_CASE.match(stmt)
+            or _FOR_LOOP.match(stmt)
+            or _DO_LOOP.match(stmt)
+            or _WHILE_LOOP.match(stmt)
+            or _WITH_BLOCK.match(stmt)
+            or _TYPE_BLOCK.match(stmt)
+            or _ENUM_BLOCK.match(stmt)
+        ):
+            delta += 1
+        elif idx > 0 and _INDENT_DECREASE.match(stmt):
+            delta -= 1
+    return delta
 
 def format_vba(source: str, indent_size: int = 4) -> str:
     """
@@ -63,11 +105,13 @@ def format_vba(source: str, indent_size: int = 4) -> str:
     if indent_size < 0:
         raise ValueError("indent_size must be non-negative")
     indent_str = " " * indent_size
-    lines = source.split("\n")
+    normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
     header_end = designer_preamble_length(lines)
     output = lines[:header_end]
     indent_level = 0
     prev_blank = False
+    in_if_continuation = False
 
     for raw_line in lines[header_end:]:
         line = raw_line.rstrip()
@@ -86,6 +130,17 @@ def format_vba(source: str, indent_size: int = 4) -> str:
             output.append(line)
             continue
 
+        code = _strip_trailing_comment(stripped)
+        continues = code.endswith(" _") or code == "_"
+
+        if in_if_continuation:
+            output.append((indent_str * (indent_level + 1)) + stripped)
+            if not continues:
+                in_if_continuation = False
+                if _THEN_END.search(code):
+                    indent_level += 1
+            continue
+
         # Check for indent decrease BEFORE applying indent
         if _INDENT_DECREASE.match(stripped):
             indent_level = max(0, indent_level - 1)
@@ -102,33 +157,21 @@ def format_vba(source: str, indent_size: int = 4) -> str:
 
         output.append((indent_str * current_indent) + stripped)
 
-        # Check for indent increase AFTER applying indent
-        if _INDENT_INCREASE.match(stripped):
-            indent_level += 1
+        if continues and (_IF_START.match(code) or _ELSE.match(code)):
+            in_if_continuation = True
+            continue
 
-        if _IF_THEN_BLOCK.match(_strip_trailing_comment(stripped)):
-            indent_level += 1
-        elif _SELECT_CASE.match(stripped):
-            indent_level += 1
-        elif _FOR_LOOP.match(stripped):
-            indent_level += 1
-        elif _DO_LOOP.match(stripped):
-            indent_level += 1
-        elif _WHILE_LOOP.match(stripped):
-            indent_level += 1
-        elif _WITH_BLOCK.match(stripped):
-            indent_level += 1
-        elif _TYPE_BLOCK.match(stripped):
-            indent_level += 1
-        elif _ENUM_BLOCK.match(stripped):
-            indent_level += 1
+        # Check for indent increase AFTER applying indent
+        indent_level = max(0, indent_level + _line_indent_delta(code))
 
         # Else/ElseIf: restore indent for body
         if _ELSE.match(stripped):
             indent_level += 1
 
         # Track proc exit
-        if re.match(r"^End\s+(Sub|Function|Property)", stripped, re.IGNORECASE):
+        if _PROC_END.match(stripped) or any(
+            _PROC_END.match(stmt.strip()) for stmt in _split_colon_statements(code)[1:]
+        ):
             indent_level = 0
 
     # Ensure trailing newline
@@ -162,7 +205,6 @@ def format_file(
     """
     import difflib
 
-    from xlvbatools.vba._io import read_vba_text
     original = read_vba_text(filepath)
 
     formatted = format_vba(original, indent_size=indent_size)
@@ -191,8 +233,20 @@ def format_file(
             "diff": "".join(diff_lines),
         }
 
-    with open(filepath, "w", encoding="utf-8", newline="\r\n") as f:
-        f.write(formatted)
+    parent = os.path.dirname(os.path.abspath(filepath))
+    fd, temp_path = tempfile.mkstemp(prefix=".xlvba-fmt-", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\r\n") as f:
+            f.write(formatted)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, filepath)
+    except BaseException:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
 
     logger.info(f"Formatted: {filepath} ({lines_changed} lines changed)")
     return {"changed": True, "lines_changed": lines_changed}
@@ -202,13 +256,15 @@ def format_directory(
     source_dir: str,
     dry_run: bool = False,
     indent_size: int = 4,
-    extensions: tuple = (".bas", ".cls"),
+    extensions: tuple = (".bas", ".cls", ".frm"),
 ) -> list[dict]:
     """Format all VBA files in a directory."""
+    lowered_exts = tuple(ext.casefold() for ext in extensions)
     results = []
-    for root, _, files in os.walk(source_dir):
+    for root, dirs, files in os.walk(source_dir):
+        dirs.sort()
         for fname in sorted(files):
-            if not fname.casefold().endswith(extensions):
+            if not fname.casefold().endswith(lowered_exts):
                 continue
             filepath = os.path.join(root, fname)
             result = format_file(filepath, dry_run=dry_run, indent_size=indent_size)

@@ -191,6 +191,10 @@ def test_live_workflow_timeout_retains_step_progress_and_does_not_replay(
 def test_twenty_five_live_workflows_leave_no_process_or_finalizer_diagnostics(
     runtime_error_workbook,
 ):
+    import os
+
+    profile = os.environ.get("XLVBA_STRESS_PROFILE", "soak").strip().lower()
+    iterations = 5 if profile == "release" else 25
     code = textwrap.dedent(
         """
         import json
@@ -200,7 +204,8 @@ def test_twenty_five_live_workflows_leave_no_process_or_finalizer_diagnostics(
         from xlvbatools.core.process import is_process_running
 
         project = Project.open(sys.argv[1])
-        for iteration in range(25):
+        iterations = int(sys.argv[2])
+        for iteration in range(iterations):
             result = project.workflow(
                 [
                     MacroStep("retrieve", "WorkflowRetrieve"),
@@ -232,12 +237,15 @@ def test_twenty_five_live_workflows_leave_no_process_or_finalizer_diagnostics(
                 "excel_pid": result.diagnostics.excel_pid,
                 "cleanup": result.to_dict()["diagnostics"]["cleanup"],
             }), flush=True)
-        print("WORKFLOW_STRESS_COMPLETE=25", flush=True)
+        print(f"WORKFLOW_STRESS_COMPLETE={iterations}", flush=True)
         """
     )
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output:
         completed = subprocess.run(
-            [sys.executable, "-X", "faulthandler", "-c", code, runtime_error_workbook],
+            [
+                sys.executable, "-X", "faulthandler", "-c", code,
+                runtime_error_workbook, str(iterations),
+            ],
             stdout=output,
             stderr=subprocess.STDOUT,
             timeout=600,
@@ -246,8 +254,8 @@ def test_twenty_five_live_workflows_leave_no_process_or_finalizer_diagnostics(
         combined = output.read()
 
     assert completed.returncode == 0, combined
-    assert "WORKFLOW_STRESS_COMPLETE=25" in combined, combined
-    assert combined.count("WORKFLOW_PROGRESS=") == 25, combined
+    assert f"WORKFLOW_STRESS_COMPLETE={iterations}" in combined, combined
+    assert combined.count("WORKFLOW_PROGRESS=") == iterations, combined
     for signature in (
         "Windows fatal exception", "0x800706ba", "0x80010108",
         "RPC server is unavailable", "CoInitialize has not been called",

@@ -24,8 +24,8 @@ class BackupConfig:
 @dataclass
 class LintConfig:
     """Static analysis configuration."""
-    protected_sheets: list = field(default_factory=list)
-    disabled_rules: list = field(default_factory=list)
+    protected_sheets: list[str] = field(default_factory=list)
+    disabled_rules: list[str] = field(default_factory=list)
 
 
 @dataclass

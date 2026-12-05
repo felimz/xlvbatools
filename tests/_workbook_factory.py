@@ -66,6 +66,20 @@ Public Sub RaiseMultilineError()
 End Sub
 '''
 
+BATCH_FILENAMES: dict[str, str] = {
+    "minimal": "minimal.xlsm",
+    "runtime": "runtime_error.xlsm",
+    "compile_error": "compile_error.xlsm",
+    "duplicate_declaration": "duplicate_declaration.xlsm",
+    "userform": "userform.xlsm",
+    "qualified_lint": "qualified_lint.xlsm",
+    "startup_event": "startup_event.xlsm",
+    "rich_text": "rich_text.xlsm",
+    "date_currency": "date_currency.xlsm",
+    "gridlines_true": "gridlines_true.xlsm",
+    "gridlines_false": "gridlines_false.xlsm",
+}
+
 
 def _add_module(workbook, name: str, source: str):
     component = workbook.VBProject.VBComponents.Add(1)
@@ -75,34 +89,18 @@ def _add_module(workbook, name: str, source: str):
     return component, code_module
 
 
-def _build(kind: str, output: Path, marker: Path | None) -> None:
-    import pythoncom
-    import win32com.client
-    import win32process
-
-    from xlvbatools.core.process import is_process_running, kill_process_by_pid
-
-    excel = None
-    workbook = None
+def _populate_workbook(workbook, kind: str, marker: Path | None) -> None:
     component = None
     code_module = None
     workbook_module = None
     sheet = None
     cell = None
     interior = None
-    excel_pid = None
-    com_initialized = False
-    pythoncom.CoInitialize()
-    com_initialized = True
+    border = None
+    characters = None
+    window = None
+    label = None
     try:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        excel = win32com.client.DispatchEx("Excel.Application")
-        _, excel_pid = win32process.GetWindowThreadProcessId(excel.Hwnd)
-        excel.Visible = False
-        excel.DisplayAlerts = False
-        excel.EnableEvents = False
-        workbook = excel.Workbooks.Add()
-
         if kind in {"runtime", "compile_error", "duplicate_declaration"}:
             component, code_module = _add_module(
                 workbook, "modReliabilityTest", RUNTIME_MODULE,
@@ -130,9 +128,9 @@ def _build(kind: str, output: Path, marker: Path | None) -> None:
             component = None
             component, code_module = _add_module(
                 workbook, "FormCheck",
-                'Public Function ReadCaption() As String\n'
-                '    ReadCaption = ReviewForm.StatusLabel.Caption\n'
-                '    Unload ReviewForm\nEnd Function\n',
+                "Public Function ReadCaption() As String\n"
+                "    ReadCaption = ReviewForm.StatusLabel.Caption\n"
+                "    Unload ReviewForm\nEnd Function\n",
             )
         elif kind == "runtime":
             pass
@@ -156,7 +154,11 @@ def _build(kind: str, output: Path, marker: Path | None) -> None:
             )
         elif kind == "qualified_lint":
             for module in ("FirstModule", "SecondModule"):
-                _add_module(workbook, module, "Option Explicit\nPublic Sub SharedName()\nEnd Sub")
+                component, code_module = _add_module(
+                    workbook, module, "Option Explicit\nPublic Sub SharedName()\nEnd Sub",
+                )
+                code_module = None
+                component = None
             component, code_module = _add_module(workbook, "Caller", (
                 "Option Explicit\n"
                 "Public Static Sub RunBoth(ParamArray args() As Variant)\n"
@@ -164,17 +166,18 @@ def _build(kind: str, output: Path, marker: Path | None) -> None:
                 "End Sub"
             ))
         elif kind == "startup_event":
-            if marker is None:
-                raise ValueError("startup_event requires --marker")
             workbook_module = workbook.VBProject.VBComponents.Item("ThisWorkbook")
             code_module = workbook_module.CodeModule
-            marker_literal = str(marker).replace('"', '""')
+            if marker is not None:
+                marker_expr = '"' + str(marker).replace('"', '""') + '"'
+            else:
+                marker_expr = 'ThisWorkbook.Path & "\\workbook_open_ran.txt"'
             code_module.AddFromString((
                 "Option Explicit\n"
                 "Private Sub Workbook_Open()\n"
                 "    Dim channel As Integer\n"
                 "    channel = FreeFile\n"
-                f'    Open "{marker_literal}" For Output As #channel\n'
+                f"    Open {marker_expr} For Output As #channel\n"
                 '    Print #channel, "Workbook_Open executed"\n'
                 "    Close #channel\n"
                 "End Sub\n"
@@ -186,22 +189,134 @@ def _build(kind: str, output: Path, marker: Path | None) -> None:
                 "modStartupSafety",
                 "Option Explicit\nPublic Sub SafeProcedure()\nEnd Sub\n",
             )
+        elif kind == "rich_text":
+            sheet = workbook.Worksheets(1)
+            cell = sheet.Range("A1")
+            cell.Value = "BoldPlain"
+            cell.Font.Bold = False
+            cell.Font.Italic = False
+            characters = cell.GetCharacters(1, 4)
+            characters.Font.Bold = True
+            characters = None
+            characters = cell.GetCharacters(5, 5)
+            characters.Font.Italic = True
+            characters = None
+            cell = None
+            sheet = None
+        elif kind == "date_currency":
+            sheet = workbook.Worksheets(1)
+            cell = sheet.Range("A1")
+            cell.Formula = "=DATE(2026,1,2)"
+            cell.NumberFormat = "yyyy-mm-dd"
+            cell = sheet.Range("B1")
+            cell.Value = 12.34
+            cell.NumberFormat = "$0.00"
+            workbook.Names.Add(Name="DeliveryDate", RefersTo=f"={sheet.Name}!$A$1")
+            cell = None
+            sheet = None
+        elif kind in {"gridlines_true", "gridlines_false"}:
+            sheet = workbook.Worksheets(1)
+            sheet.Range("A1:D6").RowHeight = 36
+            sheet.Range("A1:D6").ColumnWidth = 12
+            sheet.Range("A1:D6").Interior.ColorIndex = -4142  # No fill.
+            sheet.Range("A1").Value = "Content"
+            sheet.Range("A2:B2").Merge()
+            sheet.Range("A3:B4").Interior.Color = 40 + 80 * 256 + 120 * 65536
+            border = sheet.Range("A5:D5").Borders(9)  # xlEdgeBottom.
+            border.LineStyle = 1
+            border.Color = 255  # Red cell border must remain visible in off mode.
+            border.Weight = 2
+            border = None
+            window = workbook.Windows(1)
+            window.DisplayGridlines = kind == "gridlines_true"
+            window = None
+            sheet = None
         elif kind != "minimal":
             raise ValueError(f"Unknown workbook fixture kind: {kind}")
-
-        code_module = None
-        component = None
-        gc.collect()
-        workbook.SaveAs(str(output), FileFormat=52)
-        workbook.Close(False)
-        workbook = None
     finally:
-        code_module = None
-        del component
-        workbook_module = None
+        label = None
+        window = None
+        characters = None
+        border = None
         interior = None
         cell = None
         sheet = None
+        workbook_module = None
+        code_module = None
+        component = None
+
+
+def _wait_for_factory_exit(excel_pid: int, timeout: float = 20.0) -> bool:
+    from xlvbatools.core.process import (
+        close_process_handle,
+        is_process_running,
+        open_process_sync_handle,
+        wait_handle_or_message,
+    )
+    from xlvbatools.core.session import ExcelSession
+
+    deadline = time.monotonic() + timeout
+    handle = open_process_sync_handle(excel_pid)
+    pump_messages = True
+    try:
+        while is_process_running(excel_pid):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return not is_process_running(excel_pid)
+            if pump_messages:
+                try:
+                    ExcelSession._pump_shutdown_messages()
+                except Exception:
+                    pump_messages = False
+            slice_seconds = min(0.1, max(0.0, deadline - time.monotonic()))
+            if handle is not None:
+                if wait_handle_or_message(handle, max(1, int(slice_seconds * 1000))) == 0:
+                    return True
+            else:
+                time.sleep(slice_seconds)
+        return True
+    finally:
+        if handle is not None:
+            close_process_handle(handle)
+
+
+def _build_many(specs: list[tuple[str, Path, Path | None]]) -> None:
+    import pythoncom
+    import win32com.client
+    import win32process
+
+    from xlvbatools.core.process import is_process_running, kill_process_by_pid
+
+    excel = None
+    workbook = None
+    sentinel = None
+    quit_dispatch = None
+    excel_pid = None
+    com_initialized = False
+    pythoncom.CoInitialize()
+    com_initialized = True
+    try:
+        excel = win32com.client.DispatchEx("Excel.Application")
+        _, excel_pid = win32process.GetWindowThreadProcessId(excel.Hwnd)
+        excel.Visible = False
+        excel.DisplayAlerts = False
+        excel.EnableEvents = False
+
+        # Keep one lightweight sentinel workbook open across the batch so
+        # closing each saved template never tears down Excel's automation server.
+        sentinel = excel.Workbooks.Add()
+        sentinel.Saved = True
+
+        for kind, output, marker in specs:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            workbook = excel.Workbooks.Add()
+            _populate_workbook(workbook, kind, marker)
+            gc.collect()
+            workbook.SaveAs(str(output), FileFormat=52)
+            workbook.Close(False)
+            workbook = None
+            gc.collect()
+    finally:
         if workbook is not None:
             try:
                 workbook.Close(False)
@@ -210,45 +325,95 @@ def _build(kind: str, output: Path, marker: Path | None) -> None:
         workbook = None
         if excel is not None:
             try:
-                excel.Quit()
+                excel.EnableEvents = False
+                excel.DisplayAlerts = False
+                if sentinel is None:
+                    sentinel = excel.Workbooks.Add()
+                sentinel.Saved = True
+            except Exception:
+                sentinel = None
+            try:
+                quit_dispatch = excel._oleobj_
+                quit_dispid = quit_dispatch.GetIDsOfNames("Quit")
+                excel = None
+                sentinel = None
+                gc.collect()
+                gc.collect()
+                quit_dispatch.Invoke(quit_dispid, 0, 1, 0)
             except Exception:
                 pass
+            finally:
+                sentinel = None
+                excel = None
+                quit_dispatch = None
+                gc.collect()
+        sentinel = None
         excel = None
-        gc.collect()
+        quit_dispatch = None
         gc.collect()
         if com_initialized:
-            pythoncom.CoUninitialize()
+            try:
+                pythoncom.CoFreeUnusedLibraries()
+            finally:
+                pythoncom.CoUninitialize()
         if excel_pid is not None:
-            deadline = time.time() + 20
-            while time.time() < deadline and is_process_running(excel_pid):
-                time.sleep(0.1)
-            if is_process_running(excel_pid):
+            if not _wait_for_factory_exit(excel_pid, timeout=20.0):
                 kill_process_by_pid(excel_pid)
-                deadline = time.time() + 10
-                while time.time() < deadline and is_process_running(excel_pid):
-                    time.sleep(0.1)
+                _wait_for_factory_exit(excel_pid, timeout=10.0)
             if is_process_running(excel_pid):
                 raise RuntimeError(f"Fixture Excel PID {excel_pid} did not exit")
+
+
+def _build(kind: str, output: Path, marker: Path | None) -> None:
+    _build_many([(kind, output, marker)])
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--kind",
-        required=True,
-        choices=(
-            "qualified_lint",
-            "minimal",
-            "runtime",
-            "compile_error",
-            "duplicate_declaration",
-            "startup_event",
-            "userform",
-        ),
+        choices=tuple(BATCH_FILENAMES),
     )
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--marker", type=Path)
+    parser.add_argument(
+        "--batch-dir",
+        type=Path,
+        help="build multiple static template workbooks inside one Excel process",
+    )
+    parser.add_argument(
+        "--kinds",
+        help="comma-separated subset of kinds for --batch-dir (default: all)",
+    )
     args = parser.parse_args()
+
+    if args.batch_dir is not None:
+        if args.kind is not None or args.output is not None:
+            parser.error("--batch-dir cannot be combined with --kind or --output")
+        batch_dir = args.batch_dir.resolve()
+        if args.kinds:
+            kinds = [item.strip() for item in args.kinds.split(",") if item.strip()]
+            unknown = [item for item in kinds if item not in BATCH_FILENAMES]
+            if unknown:
+                parser.error(f"Unknown workbook fixture kinds: {', '.join(unknown)}")
+        else:
+            kinds = list(BATCH_FILENAMES)
+        specs = [
+            (kind, batch_dir / BATCH_FILENAMES[kind], None)
+            for kind in kinds
+            if not (batch_dir / BATCH_FILENAMES[kind]).is_file()
+        ]
+        try:
+            if specs:
+                _build_many(specs)
+        except Exception:
+            traceback.print_exc()
+            return 1
+        print(f"WORKBOOK_FIXTURE_BATCH_READY={batch_dir}", flush=True)
+        return 0
+
+    if args.kind is None or args.output is None:
+        parser.error("either --batch-dir or both --kind and --output are required")
     try:
         _build(args.kind, args.output.resolve(), args.marker)
     except Exception:

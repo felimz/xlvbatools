@@ -57,7 +57,10 @@ def local_result(
 def print_table(headers: tuple[str, ...], rows: Iterable[Iterable[Any]]) -> None:
     """Render a dependency-free aligned table."""
     normalized = [
-        tuple("" if value is None else str(value) for value in row)
+        tuple(
+            "" if value is None else " ".join(str(value).splitlines())
+            for value in row
+        )
         for row in rows
     ]
     widths = [len(header) for header in headers]

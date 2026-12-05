@@ -1,8 +1,8 @@
 """Command implementations for the xlvba CLI."""
 
 import json
-import math
 import os
+import re
 import sys
 
 from xlvbatools import Artifact
@@ -13,6 +13,10 @@ from xlvbatools.cli.presentation import (
     local_result as _local_result,
     print_result_json as _print_result_json,
     print_table as _print_table,
+)
+
+_NUMERIC_LITERAL_RE = re.compile(
+    r"^[+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
 )
 
 
@@ -291,8 +295,10 @@ def _cmd_lint(args):
 
     source = args.source or _cfg_path(cfg, "vba_source_path", "vba_source")
     project = _project(cfg, workbook=args.workbook, source=source)
+    use_workbook = bool(args.workbook or (not args.source and not os.path.exists(source)))
+    operation_name = "lint_workbook" if use_workbook else "lint_source"
     try:
-        if args.workbook or (not args.source and not os.path.exists(source)):
+        if use_workbook:
             result = project.lint_workbook(
                 timeout=args.timeout,
                 severities=args.severity,
@@ -312,7 +318,7 @@ def _cmd_lint(args):
             )
     except ValueError as error:
         result = _local_result(
-            "lint_source",
+            operation_name,
             success=False,
             error=error,
             code="invalid_lint_options",
@@ -320,7 +326,7 @@ def _cmd_lint(args):
         _fail_result(args, result, "Lint options are invalid", exit_code=2)
     except (FileNotFoundError, OSError) as error:
         result = _local_result(
-            "lint_source",
+            operation_name,
             success=False,
             error=error,
             code="invalid_lint_target",
@@ -331,6 +337,8 @@ def _cmd_lint(args):
 
     if _is_machine(args):
         _print_result_json(result)
+    elif not result.success and result.error is not None and result.error.code != "lint_failed":
+        print(f"ERROR: {result.error.message}", file=sys.stderr)
     elif _is_table(args):
         _print_table(
             ("severity", "rule", "file", "line", "message"),
@@ -382,17 +390,17 @@ def _cmd_run(args):
     elif _is_table(args):
         payload = result.to_dict()
         macro = payload.get("data") or {}
-        _print_table(
-            ("field", "value"),
-            (
-                ("success", result.success),
-                ("phase", result.phase),
-                ("elapsed_seconds", result.elapsed_seconds),
-                ("macro", macro.get("macro") if isinstance(macro, dict) else args.macro),
-                ("run_id", macro.get("run_id") if isinstance(macro, dict) else None),
-                ("excel_pid", result.diagnostics.excel_pid),
-            ),
-        )
+        rows = [
+            ("success", result.success),
+            ("phase", result.phase),
+            ("elapsed_seconds", result.elapsed_seconds),
+            ("macro", macro.get("macro") if isinstance(macro, dict) else args.macro),
+            ("run_id", macro.get("run_id") if isinstance(macro, dict) else None),
+            ("excel_pid", result.diagnostics.excel_pid),
+        ]
+        if result.error is not None:
+            rows.append(("error", result.error.message))
+        _print_table(("field", "value"), rows)
     else:
         status = "OK" if result.success else "FAILED"
         elapsed = result.elapsed_seconds or 0
@@ -462,9 +470,11 @@ def _cmd_workflow(args):
             ("id", "kind", "status", "phase", "elapsed_seconds"),
             (
                 (step.id, step.kind, step.status, step.phase, step.elapsed_seconds)
-                for step in workflow.steps
+                for step in (workflow.steps if workflow is not None else ())
             ),
         )
+        if result.error is not None:
+            print(f"Error: {result.error.message}", file=sys.stderr)
     else:
         status = "OK" if result.success else "FAILED"
         print(f"{status} workflow ({result.elapsed_seconds or 0:.2f}s)")
@@ -604,21 +614,23 @@ def _cmd_dump(args):
                   log_dir=_cfg_path(cfg, "log_dir_path", "log_dir"),
                   log_name=cfg.log_name)
 
-    sheets = args.sheets.split(",") if args.sheets else None
-
-    if not sheets:
+    raw_sheets = [item.strip() for item in args.sheets.split(",")] if args.sheets else []
+    if not raw_sheets or any(not item for item in raw_sheets):
         result = _local_result(
             "inspect",
             success=False,
-            error="Specify --sheets for workbook inspection",
+            error="Specify non-empty comma-separated --sheets for workbook inspection",
             code="invalid_arguments",
         )
-        _fail_result(args, result, "Missing worksheet selection")
+        _fail_result(args, result, "Missing or invalid worksheet selection", exit_code=2)
+    sheets = raw_sheets
     project = _project(cfg, workbook=args.workbook)
     include_screenshots = getattr(args, "screenshot", False)
     include_data = (
         getattr(args, "data", False)
         or getattr(args, "rich_text", False)
+        or bool(args.write_json)
+        or bool(args.write_markdown)
         or not include_screenshots
     )
     out_json = args.write_json if include_data else None
@@ -637,13 +649,32 @@ def _cmd_dump(args):
     if _is_machine(args):
         _print_result_json(result)
     elif _is_table(args):
-        _print_table(
-            ("sheet", "screenshot"),
-            result.data.screenshots.items(),
-        )
+        if result.data and result.data.screenshots:
+            _print_table(
+                ("sheet", "screenshot"),
+                result.data.screenshots.items(),
+            )
+        elif result.data and isinstance(result.data.workbook_data, dict):
+            sheet_map = result.data.workbook_data.get("sheets") or {}
+            _print_table(
+                ("sheet", "cells", "errors"),
+                (
+                    (
+                        name,
+                        len(info.get("cells") or {}) if isinstance(info, dict) else 0,
+                        len(info.get("errors_found") or []) if isinstance(info, dict) else 0,
+                    )
+                    for name, info in sheet_map.items()
+                ),
+            )
     else:
-        for name, path in result.data.screenshots.items():
-            print(f"  {name}: {path}")
+        if result.data and result.data.screenshots:
+            for name, path in result.data.screenshots.items():
+                print(f"  {name}: {path}")
+        elif result.data and isinstance(result.data.workbook_data, dict):
+            for name, info in (result.data.workbook_data.get("sheets") or {}).items():
+                cell_count = len(info.get("cells") or {}) if isinstance(info, dict) else 0
+                print(f"  {name}: {cell_count} cell(s)")
         if out_json:
             print(f"JSON written to: {out_json}")
         if out_md:
@@ -659,38 +690,41 @@ def _cmd_modify(args):
                   log_dir=_cfg_path(cfg, "log_dir_path", "log_dir"),
                   log_name=cfg.log_name)
 
-    # Parse value with type detection
+    # Parse clean numeric literals without mangling leading-zero or underscore IDs
     value = args.value
     if value is not None:
-        try:
-            numeric = float(value)
-            if math.isfinite(numeric):
-                value = int(numeric) if numeric.is_integer() else numeric
-        except ValueError:
-            pass
+        stripped = value.strip()
+        if _NUMERIC_LITERAL_RE.fullmatch(stripped):
+            numeric = float(stripped)
+            value = int(numeric) if numeric.is_integer() and "." not in stripped and "e" not in stripped.lower() else numeric
 
     project = _project(cfg, workbook=args.workbook)
-    result = project.modify(
-        sheet=args.sheet or "Sheet1",
-        cell=args.cell,
-        value=value,
-        formula=args.formula,
-        name=args.name,
-        refers_to=args.refers_to,
-        delete_name=args.delete_name,
-        timeout=args.timeout,
-    )
+    try:
+        result = project.modify(
+            sheet=args.sheet or "Sheet1",
+            cell=args.cell,
+            value=value,
+            formula=args.formula,
+            name=args.name,
+            refers_to=args.refers_to,
+            delete_name=args.delete_name,
+            timeout=args.timeout,
+        )
+    except (ValueError, TypeError) as error:
+        result = _local_result(
+            "modify", success=False, error=error, code="invalid_arguments",
+        )
+        _fail_result(args, result, "Invalid modify options", exit_code=2)
     if _is_machine(args):
         _print_result_json(result)
     elif _is_table(args):
         payload = result.to_dict().get("data")
-        if isinstance(payload, dict):
-            _print_table(("field", "value"), payload.items())
-        else:
-            _print_table(
-                ("field", "value"),
-                (("success", result.success), ("result", payload)),
-            )
+        rows = list(payload.items()) if isinstance(payload, dict) else [
+            ("success", result.success), ("result", payload),
+        ]
+        if result.error is not None:
+            rows.append(("error", result.error.message))
+        _print_table(("field", "value"), rows)
     else:
         print("OK" if result.success else "FAILED")
         if result.error:
@@ -778,24 +812,31 @@ def _cmd_fmt(args):
     cfg = load_config()
     src = args.source or _cfg_path(cfg, "vba_source_path", "vba_source")
 
-    if os.path.isfile(src):
-        from xlvbatools.vba.formatter import format_file
-        item = format_file(src, dry_run=args.dry_run, indent_size=args.indent)
-        item["file"] = os.path.abspath(src)
-        results = (item,)
-    elif os.path.isdir(src):
-        from xlvbatools.vba.formatter import format_directory
-        results = tuple(
-            format_directory(src, dry_run=args.dry_run, indent_size=args.indent)
-        )
-    else:
-        result = _local_result(
-            "format",
-            success=False,
-            error=f"Source not found: {os.path.abspath(src)}",
-            code="source_not_found",
-        )
-        _fail_result(args, result, "Format source not found", exit_code=2)
+    try:
+        if os.path.isfile(src):
+            from xlvbatools.vba.formatter import format_file
+            item = format_file(src, dry_run=args.dry_run, indent_size=args.indent)
+            item["file"] = os.path.abspath(src)
+            results = (item,)
+        elif os.path.isdir(src):
+            from xlvbatools.vba.formatter import format_directory
+            results = tuple(
+                format_directory(src, dry_run=args.dry_run, indent_size=args.indent)
+            )
+        else:
+            result = _local_result(
+                "format",
+                success=False,
+                error=f"Source not found: {os.path.abspath(src)}",
+                code="source_not_found",
+            )
+            _fail_result(args, result, "Format source not found", exit_code=2)
+    except ValueError as error:
+        result = _local_result("format", success=False, error=error, code="invalid_arguments")
+        _fail_result(args, result, "Invalid format options", exit_code=2)
+    except OSError as error:
+        result = _local_result("format", success=False, error=error, code="format_io_error")
+        _fail_result(args, result, "Format failed", exit_code=1)
 
     changed = tuple(item for item in results if item.get("changed"))
     result = _local_result(
@@ -869,12 +910,20 @@ def _cmd_graph(args):
 
     artifacts = ()
     if args.output:
-        with open(args.output, "w", encoding="utf-8") as f:
-            f.write(content)
+        try:
+            output_path = os.path.abspath(args.output)
+            parent = os.path.dirname(output_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(output_path, "w", encoding="utf-8") as f:
+                f.write(content)
+        except OSError as error:
+            result = _local_result("graph", success=False, error=error, code="graph_write_failed")
+            _fail_result(args, result, "Could not write graph output", exit_code=1)
         artifacts = (
             Artifact(
                 kind="graph",
-                path=os.path.abspath(args.output),
+                path=output_path,
                 media_type=(
                     "application/json"
                     if graph_format == "json"
@@ -915,8 +964,18 @@ def _cmd_graph(args):
 
 def _cmd_snapshot_help(args):
     if not hasattr(args, "snapshot_command") or args.snapshot_command is None:
-        print("Usage: xlvba snapshot <create|list|info|restore|diff|prune>")
-        sys.exit(0)
+        result = _local_result(
+            "snapshot",
+            success=False,
+            error="Specify a snapshot subcommand: create, list, info, restore, diff, or prune",
+            code="invalid_arguments",
+        )
+        _fail_result(
+            args,
+            result,
+            "Usage: xlvba snapshot <create|list|info|restore|diff|prune>",
+            exit_code=2,
+        )
 
 
 def _cmd_version(args):

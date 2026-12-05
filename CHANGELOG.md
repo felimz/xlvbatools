@@ -6,6 +6,65 @@ All notable changes are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.5.4] - 2026-12-05
+
+### Added
+
+- Add `scripts/qualify.py` to run clean-checkout builds, static gates,
+  concurrent Python packaging checks, and parallel live Excel verification in
+  one command with structured timing output.
+- Add `--workers`, `--profile {soak,release}`, `--fixture-dir`, `--wheel-path`,
+  `--skip-distribution`, and the `excel-all` suite to `scripts/test.py`,
+  isolating desktop-UI screenshot tests into one serial lane alongside
+  load-balanced headless Excel lanes with native crash-signature scanning.
+- Support batched single-process template generation (`--batch-dir`) in the
+  test workbook factory and `--xlvba-fixture-dir` / `--wheel-path` /
+  `--stress-profile` options in pytest.
+- Expand `mypy` coverage to the full `src/xlvbatools` package in CI and
+  configuration.
+
+### Changed
+
+- Use `MsgWaitForMultipleObjects` on an exact-PID process handle during
+  graceful Excel teardown and event-driven `process.wait()` in the worker
+  parent, removing fixed polling latency without altering cleanup contracts.
+- Overlap Excel's post-`Workbooks.Open` settle budget with real session work on
+  successful opens while preserving the full settle interval before `Quit` on
+  instant-exit and rejected-open (VAL-02) paths.
+- Eliminate redundant `PrintWindow`/window-prep passes and disk PNG round-trips
+  during native screenshot capture, reducing paint dwell from 200 ms to 60 ms.
+- Modularize shared VBA built-in symbols (`analysis/_builtins.py`) and
+  Markdown workbook rendering (`workbook/_markdown.py`).
+
+### Fixed
+
+- Remove stale component files from managed VBA folders during full
+  `extract_all`, while preserving unrelated root files.
+- Validate `Attribute VB_Name` before removing an existing workbook component
+  during injection, disable `save_on_exit` on standalone injection or cell
+  modification failures, support ActiveX `.dsx` resources safely, and reject
+  path traversal in manifests and component paths.
+- Capture all visible `#32770` dialogs owned by the target Excel PID
+  (including custom `MsgBox` titles and localized Office dialogs), use
+  monotonic deadlines, and early-exit VBE compile polling once finished.
+- Temporarily unhide and restore hidden worksheets when
+  `include_hidden_sheets=True` is explicitly requested, sanitize Windows-illegal
+  screenshot filenames, validate GDI handles in native capture, and propagate
+  workbook close errors and underlying workflow step error types.
+- Fix VBA token diff normalization (`#If` comments, `#1` file channels,
+  numbers, and two-character operators), zero-argument expression call
+  detection and `Property Get`/`Let` visibility in call graphs, `Static` /
+  multiline `If` / colon-statement formatting, lint rule false positives and
+  case-insensitive `disabled_rules`, line-stable `DV001`/`DP001` baseline
+  fingerprints, and snapshot zip-slip/symlink/prune/hash-delimiter edge cases.
+- Fix CLI option inheritance (`xlvba agents --text install`), TOML escaping and
+  unknown-key rejection in configuration loading, string-token preservation
+  (`"007"`, `"2026_01"`) in `xlvba modify`, `xlvba dump --write-json` implying
+  data collection, and JSON exit-code-2 envelopes for `xlvba snapshot`.
+- Fix `publish_tree` relative/8.3 path handling on Windows, rotating log
+  handler teardown and `log_name` validation, `PlatformError` inheritance from
+  `XlvbaError`, and malformed `direct_url.json` handling in `version.py`.
+
 ## [1.5.3] - 2026-12-04
 
 ### Changed
