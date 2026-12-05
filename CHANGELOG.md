@@ -6,6 +6,14 @@ All notable changes are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.5.3] - 2026-12-04
+
+### Changed
+
+- Allow Excel its configured initialization interval after it rejects a workbook.
+  This gives Office background services time to settle before the worker requests
+  shutdown. The default interval adds 1.5 seconds to the rejected-open path.
+
 ## [1.5.2] - 2026-12-04
 
 ### Changed

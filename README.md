@@ -11,7 +11,7 @@ caller.
 ## Install
 
 ```powershell
-python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.5.2/xlvbatools-1.5.2-py3-none-any.whl
+python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.5.3/xlvbatools-1.5.3-py3-none-any.whl
 ```
 
 Python 3.11 through 3.15 are supported. On Windows, use

@@ -160,6 +160,7 @@ macro before checking its result, including the failing iteration.
 
 ```powershell
 .venv\Scripts\python.exe scripts/test.py excel tests/test_macro_runner.py::test_open_error_releases_dispatch_proxies_before_quit
+.venv\Scripts\python.exe scripts/test.py stress tests/test_macro_runner.py::test_open_error_releases_dispatch_proxies_before_quit -s --log-file test-results/failed-open-shutdown.log
 .venv\Scripts\python.exe scripts/test.py stress tests/test_sequential_com.py::test_fifty_project_runs_retain_progress_and_cleanup -s --log-file test-results/macro-shutdown.log
 ```
 
@@ -200,6 +201,47 @@ three v1.5.0 workers force-terminated their owned Excel process. All six
 updated workers exited gracefully, with process-exit waits of 2.44–3.13
 seconds. Each run reported the original workbook-open error on its first
 attempt. All nine owned PIDs were gone when checked after the comparison.
+
+### VAL-02 — damaged workbook rejected, Excel process exceeds shutdown deadline
+
+WA-OCEAN subsequently observed forced termination in two of three damaged-file
+trials with the v1.5.2 wheel. Its saved failing result reported one rejected
+open, no dialog, a 0.51 ms Quit call and a 20.00-second wait for the owned PID.
+The worker then terminated Excel and exited. The open error was expected.
+Forced termination failed the cleanup check.
+
+The upstream reproducer writes the bytes `not an Excel workbook` to a disposable
+`invalid.xlsm` and calls `Project.open(path).run("NeverRuns", save=False, timeout=60)`.
+With the downstream Python 3.14.4 environment and installed wheel,
+two of eight consecutive operations required termination. During another
+series, a native stack capture of one overdue Excel process (Office
+16.0.20625.20142) showed the main thread waiting in
+`OfficeWebServiceApi::ServiceRequestHelper::CloseRequest` during Office
+shutdown. A background request thread was acquiring a mutex in
+`ServiceRequestHandler::SetOnlineContentOverride` while handling an error.
+The capture identifies where Office waited. The request destination and the
+owner of the lock are unknown.
+
+The checkout applies Excel's existing 1.5-second initialization interval when
+the open call raises. Two serial comparisons alternated the wheel and the
+change in randomized order within each pair, using the same invalid file and
+the shipping 20-second shutdown deadline.
+
+| Comparison | Graceful exits with v1.5.2 | Graceful exits with the change |
+| --- | ---: | ---: |
+| Initial comparison | 27/30 | 30/30 |
+| Repeat with the edited checkout | 20/20 | 20/20 |
+
+All 100 operations preserved the original Excel error on the first attempt
+and reaped the worker. With the change, the wait after Quit ranged from
+2.33 to 4.05 seconds (median 2.53 seconds). These measurements cover a
+synthetic damaged workbook on one Office build. Downstream VAL-02 remains
+open pending qualification with the original case on a released wheel.
+
+The failed-open stress command above repeats the operation ten times in a
+single parent interpreter, using a fresh worker and owned Excel instance for
+each trial. It logs the result before checking the open error, dialog count,
+worker reaping and graceful Excel exit. The first failed trial fails the test.
 
 ## v1.0.0 validation record
 

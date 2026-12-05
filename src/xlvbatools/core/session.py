@@ -120,7 +120,8 @@ class ExcelSession:
     kill_on_enter : bool
         Whether to kill stale Excel processes on entry (default False).
     init_delay : float
-        Seconds to wait after opening for VBProject initialization (default 1.5).
+        Seconds to let Excel initialize after Workbooks.Open returns or raises
+        (default 1.5). A rejected open can leave Office startup work in progress.
     enable_watchdog : bool
         Whether to start the dialog watchdog (default True). Disable only for
         debugging when you want to see dialogs manually.
@@ -337,14 +338,18 @@ class ExcelSession:
             self.excel.EnableEvents = self.allow_workbook_events
             self.excel.AskToUpdateLinks = False
             self.excel.AutomationSecurity = 1 if self.allow_macro_execution else 3
-            self.wb = self.excel.Workbooks.Open(
-                self.workbook_path,
-                UpdateLinks=0,
-                ReadOnly=self.read_only,
-                AddToMru=False,
-                IgnoreReadOnlyRecommended=True,
-            )
-            time.sleep(self.init_delay)
+            try:
+                self.wb = self.excel.Workbooks.Open(
+                    self.workbook_path,
+                    UpdateLinks=0,
+                    ReadOnly=self.read_only,
+                    AddToMru=False,
+                    IgnoreReadOnlyRecommended=True,
+                )
+            finally:
+                # Office can still be initializing its services when Open rejects
+                # a workbook. Allow the same settling interval before Quit.
+                time.sleep(self.init_delay)
         except Exception:
             self.__exit__(*sys.exc_info())
             raise

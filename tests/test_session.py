@@ -503,6 +503,35 @@ class TestSessionProperties:
         assert created[0]["hide_vbe_main_window"] is True
 
     @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+    def test_rejected_open_settles_before_quit(self, tmp_path, monkeypatch):
+        import win32com.client
+        import win32process
+        from xlvbatools.core import session as session_module
+
+        workbook = tmp_path / "invalid.xlsm"
+        workbook.touch()
+        calls = []
+        open_error = RuntimeError("rejected workbook")
+
+        def reject_open(*args, **kwargs):
+            calls.append("open")
+            raise open_error
+
+        excel = _fake_excel(
+            Hwnd=99, Workbooks=SimpleNamespace(Open=reject_open), Quit=lambda: calls.append("quit"),
+        )
+        monkeypatch.setattr(win32com.client, "DispatchEx", lambda name: excel)
+        monkeypatch.setattr(win32process, "GetWindowThreadProcessId", lambda hwnd: (1, 4321))
+        monkeypatch.setattr(session_module, "is_process_running", lambda pid: False)
+        monkeypatch.setattr(session_module.time, "sleep", calls.append)
+
+        session = session_module.ExcelSession(str(workbook), enable_watchdog=False, init_delay=0.25)
+        with pytest.raises(RuntimeError) as caught, session:
+            pytest.fail("a rejected workbook must not enter the session")
+        assert caught.value is open_error
+        assert calls == ["open", 0.25, "quit"]
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
     def test_com_apartment_is_balanced(self, monkeypatch):
         import pythoncom
         from xlvbatools.core.session import ExcelSession

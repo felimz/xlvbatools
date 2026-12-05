@@ -1,5 +1,7 @@
 """Unit tests for structured macro orchestration."""
 
+import json
+
 import pytest
 
 
@@ -47,19 +49,32 @@ def test_timeout_requires_positive_value():
 
 
 @pytest.mark.excel
-def test_open_error_releases_dispatch_proxies_before_quit(tmp_path):
+@pytest.mark.parametrize(
+    "trials", [1, pytest.param(10, marks=pytest.mark.stress)], ids=["single", "repeated"],
+)
+def test_open_error_releases_dispatch_proxies_before_quit(tmp_path, trials):
     from xlvbatools import Project
+    from xlvbatools.core.process import is_process_running
 
     workbook = tmp_path / "invalid.xlsm"
     workbook.write_bytes(b"not an Excel workbook")
-    result = Project.open(workbook).run("NeverRuns", save=False, timeout=60)
-    assert not result.success
-    assert result.phase == "workbook_open"
-    assert result.attempt_count == 1
-    assert result.diagnostics.com_error["hresult"] is not None
-    cleanup = result.require_clean_shutdown()
-    assert cleanup.details["grace_period_seconds"] == 20
-    assert 0 <= cleanup.details["exit_wait_seconds"] <= cleanup.details["shutdown_seconds"]
+    for trial in range(1, trials + 1):
+        result = Project.open(workbook).run("NeverRuns", save=False, timeout=60)
+        print(json.dumps({"trial": trial, "result": result.to_dict()}), flush=True)
+        assert not result.success
+        assert result.phase == "workbook_open"
+        assert result.attempt_count == 1
+        assert result.diagnostics.com_error["hresult"] == -2147352567  # DISP_E_EXCEPTION
+        assert result.error is not None and workbook.name in result.error.message
+        assert not result.diagnostics.dialog_events
+        worker = result.diagnostics.worker_exit
+        assert worker is not None and worker.is_clean
+        assert not is_process_running(worker.pid)
+        cleanup = result.require_clean_shutdown()
+        assert cleanup.pid == result.diagnostics.excel_pid
+        assert not is_process_running(cleanup.pid)
+        assert cleanup.details["grace_period_seconds"] == 20
+        assert 0 <= cleanup.details["exit_wait_seconds"] <= cleanup.details["shutdown_seconds"]
 
 
 @pytest.mark.unit
