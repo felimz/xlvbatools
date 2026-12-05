@@ -300,6 +300,21 @@ payload = result.to_dict()
 cleanliness check. Serialized JSON exposes the underlying cleanup fields, not
 that derived property.
 
+For a completed Excel session, `cleanup.details["shutdown_seconds"]` measures
+teardown from entry through watchdog shutdown. `quit_call_seconds` measures
+the Excel Quit call when reached. `exit_wait_seconds` measures the initial
+wait for the owned process to exit, with its limit in `grace_period_seconds`.
+The default limit is 20 seconds. Workbook closing, the Quit call itself, and
+any forced termination are timed outside that wait. The operation's
+`timeout` covers the entire worker attempt and can expire during any of
+these phases. Increasing `timeout` alone does not extend the process-exit
+grace period.
+
+For `Project.run()`, `result.data.details["macro_elapsed_seconds"]` measures
+the macro invocation when execution reached it. Attempt diagnostics include
+worker-side session startup and teardown. The top-level `elapsed_seconds`
+also includes parent-side dispatch and worker reaping.
+
 `WorkerExitReport` is deliberately separate from `CleanupReport`: the former
 proves whether the isolated Python worker exited and was reaped, while the
 latter describes only the owned Excel lifecycle. `WorkerExitReport.is_clean`

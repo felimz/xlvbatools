@@ -46,6 +46,52 @@ def test_timeout_requires_positive_value():
         run_macro("book.xlsm", "Macro", timeout=0)
 
 
+@pytest.mark.excel
+def test_open_error_releases_dispatch_proxies_before_quit(tmp_path):
+    from xlvbatools import Project
+
+    workbook = tmp_path / "invalid.xlsm"
+    workbook.write_bytes(b"not an Excel workbook")
+    result = Project.open(workbook).run("NeverRuns", save=False, timeout=60)
+    assert not result.success
+    assert result.phase == "workbook_open"
+    assert result.attempt_count == 1
+    assert result.diagnostics.com_error["hresult"] is not None
+    cleanup = result.require_clean_shutdown()
+    assert cleanup.details["grace_period_seconds"] == 20
+    assert 0 <= cleanup.details["exit_wait_seconds"] <= cleanup.details["shutdown_seconds"]
+
+
+@pytest.mark.unit
+def test_macro_attempt_reports_session_time_and_dialogs_from_teardown(monkeypatch):
+    from types import SimpleNamespace
+    from xlvbatools.macro import runner
+
+    class Session:
+        excel_pid = 123
+
+        def __init__(self, *args, **kwargs):
+            self.cleanup_result = {}
+            self.dialog_events = []
+
+        def __enter__(self):
+            return self
+
+        def run_macro(self, name, timeout):
+            return {"success": True, "elapsed_seconds": 0.01, "dialog_events": []}
+
+        def __exit__(self, *args):
+            self.dialog_events.append(SimpleNamespace(to_dict=lambda: {"sequence": 1}))
+
+    ticks = iter([10.0, 16.0])
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(runner, "ExcelSession", Session)
+    result = runner._run_macro_once("test.xlsm", "Run", None, 60, False, False, True, "id")
+    assert result["elapsed_seconds"] == 6.0
+    assert result["macro_elapsed_seconds"] == 0.01
+    assert result["dialog_events"] == [{"sequence": 1}]
+
+
 @pytest.mark.unit
 def test_targeted_timeout_cleanup(monkeypatch):
     from xlvbatools.core import worker

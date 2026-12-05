@@ -143,6 +143,55 @@ finalizer evidence such as `Windows fatal exception`, `0x800706ba`, or
 `0x80010108`. Sequential tests must inspect both streams and confirm child
 COM proxies are released while Excel remains alive.
 
+To investigate a delayed shutdown, reproduce both a successful macro and a
+workbook-open error through the public worker. The failed-open regression
+uses an invalid disposable workbook and checks that the original COM error
+survives graceful cleanup. The stress test prints a JSON record for each
+macro before checking its result, including the failing iteration.
+
+```powershell
+.venv\Scripts\python.exe scripts/test.py excel tests/test_macro_runner.py::test_open_error_releases_dispatch_proxies_before_quit
+.venv\Scripts\python.exe scripts/test.py stress tests/test_sequential_com.py::test_fifty_project_runs_retain_progress_and_cleanup -s --log-file test-results/macro-shutdown.log
+```
+
+Compare `quit_call_seconds` with `exit_wait_seconds` in the cleanup details.
+The former measures the COM call and the latter measures the wait for process
+exit after releasing the session's COM references. Record the grace period,
+forced-termination flag, dialog events, and final process state when reporting
+an overrun.
+
+On December 4, 2026, all 50 consecutive successful macro calls exited
+gracefully on their first attempt with the 20-second limit. The median
+`Application.Quit` call took 0.7 ms. The subsequent process-exit wait
+ranged from 2.63 to 2.94 seconds (median 2.83 seconds). The earlier v1.5.0
+qualification recorded one overrun after a successful macro. These 50 runs
+did not reproduce it, and the release record has no per-phase timings for
+that iteration.
+
+An invalid `.xlsm` provided a separate, reproducible case. The v1.5.0
+worker requested Quit and force-terminated its owned process at the default
+deadline in three of three initial runs. Clearing the failed COM call's
+traceback references and releasing the session's COM apartment still left
+two of three runs over the deadline. On a diagnostic copy with a 65-second
+observation window, one of 16 processes exited naturally after 60.16 seconds.
+Its Quit call had returned in 0.65 ms. During the delay, the Excel-calling
+thread had no COM apartment, pywin32 reported zero live interfaces, and only
+hidden windows remained in the owned process. The component responsible for
+that interval is unknown.
+
+The final failed-open path suppresses events and alerts and skips creation
+of the blank shutdown workbook. In 24 consecutive trials, the owned process
+exited within 2.43–2.63 seconds, before the diagnostic's seven-second cutoff.
+A separate Windows Script Host control opened the same invalid file directly
+through Excel COM and also observed 24 graceful exits. These measurements
+were taken on Windows 11 with Python 3.14.4 and pywin32 312.
+
+In the final alternating comparison with the shipping 20-second limit, all
+three v1.5.0 workers force-terminated their owned Excel process. All six
+updated workers exited gracefully, with process-exit waits of 2.44–3.13
+seconds. Each run reported the original workbook-open error on its first
+attempt. All nine owned PIDs were gone when checked after the comparison.
+
 ## v1.0.0 validation record
 
 The integrated v1 refactor completed with:

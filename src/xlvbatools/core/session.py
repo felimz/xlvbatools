@@ -37,6 +37,7 @@ import os
 import time
 import logging
 import threading
+import traceback
 import uuid
 import sys
 from typing import TYPE_CHECKING, Any, Callable, Optional
@@ -54,6 +55,27 @@ if TYPE_CHECKING:
     from xlvbatools.core.watchdog import DialogWatchdog
 
 logger = logging.getLogger(__name__)
+
+
+def _release_dispatch_frames(error: BaseException) -> None:
+    """Release pywin32 wrapper locals before Quit while retaining the exception stack."""
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        for frame, _ in traceback.walk_tb(current.__traceback__):
+            module = frame.f_globals.get("__name__")
+            if isinstance(module, str) and (
+                module == "win32com.client" or module.startswith(("win32com.client.", "win32com.gen_py."))
+            ):
+                try:
+                    frame.clear()
+                except RuntimeError:
+                    pass  # A reentrant callback can still be executing this frame.
+        pending.extend(e for e in (current.__cause__, current.__context__) if e is not None)
 
 
 def _macro_value(value):
@@ -336,6 +358,10 @@ class ExcelSession:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
+        shutdown_started = time.monotonic()
+        details = self.cleanup_result.setdefault("details", {})
+        if exc_val is not None:
+            _release_dispatch_frames(exc_val)
         # pywin32 wrappers can participate in cycles (especially VBE,
         # Names/RefersToRange, and pytest assertion temporaries). Finalize
         # those proxies while their Excel RPC server is still alive. Waiting
@@ -350,15 +376,15 @@ class ExcelSession:
         save_error: Optional[str] = None
         shutdown_workbook = None
         sentinel_error: Optional[str] = None
-        # Keep one blank workbook open while releasing the target and top-level
-        # pywin32 proxies. Otherwise closing the last workbook can terminate a
-        # clean automation instance before those proxies finalize.
+        # Keep Excel alive while closing its last workbook and releasing its
+        # proxies. A failed Open has no target to close or protect this way.
         if self.excel is not None:
             try:
                 self.excel.EnableEvents = False
                 self.excel.DisplayAlerts = False
-                shutdown_workbook = self.excel.Workbooks.Add()
-                shutdown_workbook.Saved = True
+                if self.wb is not None:
+                    shutdown_workbook = self.excel.Workbooks.Add()
+                    shutdown_workbook.Saved = True
             except Exception as error:
                 sentinel_error = f"{type(error).__name__}: {error}"
                 logger.warning(f"Error preparing Excel shutdown workbook: {sentinel_error}")
@@ -370,13 +396,13 @@ class ExcelSession:
                         self.wb.Save()
                         logger.info("Workbook saved")
                     except Exception as e:
-                        save_error = str(e)
+                        save_error = str(e) or type(e).__name__
                         logger.error(f"Error saving workbook: {e}")
                 self.wb.Close(False)
                 pid_suffix = f" (PID: {self.excel_pid})" if self.excel_pid else ""
                 logger.info(f"Workbook closed{pid_suffix}")
         except Exception as e:
-            close_error = str(e)
+            close_error = str(e) or type(e).__name__
             logger.warning(f"Error closing workbook: {e}")
         finally:
             self.wb = None
@@ -403,7 +429,11 @@ class ExcelSession:
                 shutdown_workbook = None
                 gc.collect()
                 gc.collect()
-                quit_dispatch.Invoke(quit_dispid, 0, 1, 0)  # DISPATCH_METHOD, no result
+                quit_started = time.monotonic()
+                try:
+                    quit_dispatch.Invoke(quit_dispid, 0, 1, 0)  # DISPATCH_METHOD, no result
+                finally:
+                    details["quit_call_seconds"] = time.monotonic() - quit_started
                 quit_requested = True
                 shutdown_method = "application_quit_after_ordered_com_release"
             except Exception as error:
@@ -444,7 +474,10 @@ class ExcelSession:
                 pass
 
         if self.excel_pid is not None:
+            wait_started = time.monotonic()
             exited_gracefully = self._wait_for_excel_exit(self.exit_grace_period)
+            details["grace_period_seconds"] = self.exit_grace_period
+            details["exit_wait_seconds"] = time.monotonic() - wait_started
             self.cleanup_result["exited_gracefully"] = exited_gracefully
             if not exited_gracefully and self.terminate_owned_process:
                 logger.warning(f"Excel PID {self.excel_pid} did not exit; terminating the owned process")
@@ -469,6 +502,7 @@ class ExcelSession:
             self.cleanup_result["workbook_close_error"] = close_error
         if save_error is not None:
             self.cleanup_result["workbook_save_error"] = save_error
+        details["shutdown_seconds"] = time.monotonic() - shutdown_started
         return False  # Don't suppress exceptions
 
     def save(self) -> None:

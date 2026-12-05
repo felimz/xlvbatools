@@ -162,9 +162,6 @@ def test_fifty_project_runs_retain_progress_and_cleanup(runtime_error_workbook):
         project = Project.open(sys.argv[1])
         for iteration in range(50):
             result = project.run("CompleteNormally", timeout=60, save=False)
-            result.require_success()
-            cleanup = result.require_clean_shutdown()
-            assert not is_process_running(cleanup.pid), result.to_dict()
             payload = result.to_dict()
             print("PROJECT_RUN_PROGRESS=" + json.dumps({
                 "iteration": iteration + 1,
@@ -177,7 +174,11 @@ def test_fifty_project_runs_retain_progress_and_cleanup(runtime_error_workbook):
                 "elapsed_seconds": result.elapsed_seconds,
                 "attempts": payload["diagnostics"]["attempts"],
                 "cleanup": payload["diagnostics"]["cleanup"],
+                "dialog_events": payload["diagnostics"]["dialog_events"],
             }), flush=True)
+            result.require_success()
+            cleanup = result.require_clean_shutdown()
+            assert not is_process_running(cleanup.pid), payload
         print("PROJECT_RUN_STRESS_COMPLETE=50", flush=True)
         """
     )
@@ -199,6 +200,7 @@ def test_fifty_project_runs_retain_progress_and_cleanup(runtime_error_workbook):
         combined = output.read()
 
     assert completed.returncode == 0, combined
+    print(combined)  # Preserve per-iteration timings when pytest capture is disabled.
     assert "PROJECT_RUN_STRESS_COMPLETE=50" in combined, combined
     assert combined.count("PROJECT_RUN_PROGRESS=") == 50, combined
     for signature in (

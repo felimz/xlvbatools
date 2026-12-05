@@ -54,6 +54,9 @@ def _run_macro_once(
             result["excel_pid"] = session.excel_pid
 
         result["cleanup"] = session.cleanup_result
+        result["dialog_events"] = [event.to_dict() for event in session.dialog_events]
+        result["macro_elapsed_seconds"] = result["elapsed_seconds"]
+        result["elapsed_seconds"] = time.monotonic() - started
         if session.cleanup_result.get("workbook_save_error"):
             result.update(
                 success=False,
@@ -79,6 +82,10 @@ def _run_macro_once(
             "elapsed_seconds": time.monotonic() - started,
             "primary_error": str(error),
             "error": str(error),
+            "error_type": type(error).__name__,
+            "com_error": (
+                ExcelSession._com_error(error) if hasattr(error, "hresult") else None
+            ),
             "dialog_events": [event.to_dict() for event in session.dialog_events] if session else [],
             "cleanup": cleanup,
             "excel_pid": getattr(session, "excel_pid", None),

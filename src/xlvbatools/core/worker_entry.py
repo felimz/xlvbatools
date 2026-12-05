@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from importlib import import_module
 import json
 import os
 import sys
@@ -356,7 +358,15 @@ def main() -> int:
         arguments = request.get("arguments")
         if not isinstance(arguments, dict):
             raise ValueError("Worker arguments must be a JSON object")
-        result = _dispatch(operation, arguments, reporter)
+        if sys.platform == "win32" and not (operation == "inject" and arguments.get("dry_run")):
+            # pywin32 initializes the importing thread's COM apartment. Load it
+            # here so ExcelSession can own and release a separate STA before
+            # waiting for the Excel process to exit.
+            import_module("pythoncom")
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="excel-sta") as executor:
+                result = executor.submit(_dispatch, operation, arguments, reporter).result()
+        else:
+            result = _dispatch(operation, arguments, reporter)
     except BaseException as error:
         result = {
             "success": False,

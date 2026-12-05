@@ -15,6 +15,49 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows COM req
 
 
 @pytest.mark.unit
+def test_dispatch_frame_cleanup_preserves_exception_chain_and_caller_locals():
+    from xlvbatools.core.session import _release_dispatch_frames
+    from types import FunctionType
+
+    class Proxy:
+        pass
+
+    references = []
+
+    def wrapper():
+        proxy = Proxy()
+        references.append(weakref.ref(proxy))
+        raise ValueError("dispatch failed")
+
+    dispatch = FunctionType(
+        wrapper.__code__, {"__name__": "win32com.client.dynamic", "weakref": weakref},
+        closure=wrapper.__closure__,
+    )
+
+    def caller():
+        marker = Proxy()
+        references.append(weakref.ref(marker))
+        try:
+            dispatch()
+        except ValueError as cause:
+            raise RuntimeError("open failed") from cause
+
+    # Dynamically executed application code can have no module name.
+    run_caller = FunctionType(
+        caller.__code__, {"__name__": None, "weakref": weakref}, closure=caller.__closure__,
+    )
+    with pytest.raises(RuntimeError) as caught:
+        run_caller()
+    error = caught.value
+    assert all(reference() is not None for reference in references)
+    _release_dispatch_frames(error)
+    assert references[0]() is not None
+    assert references[1]() is None
+    assert error.__cause__.args == ("dispatch failed",)
+    assert error.__cause__.__traceback__.tb_next.tb_frame.f_code is wrapper.__code__
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("stage,message", [
     ("sentinel", "sentinel preparation failed"),
     ("save", "workbook save failed"),
@@ -85,9 +128,8 @@ def test_cleanup_errors_release_proxy_frames_before_quit(monkeypatch, stage, mes
             "RuntimeError: " + message
         )
     else:
-        assert session.cleanup_result[f"workbook_{stage}_error"] == message
-        if message:
-            assert not cleanup.is_clean, "A failed save/close must remain an unclean operation"
+        assert session.cleanup_result[f"workbook_{stage}_error"] == (message or "RuntimeError")
+        assert not cleanup.is_clean, "A failed save/close must remain an unclean operation"
 
 
 class _FaultingApplication:

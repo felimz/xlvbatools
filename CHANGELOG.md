@@ -6,6 +6,21 @@ All notable changes are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-04
+
+### Fixed
+
+- Release completed pywin32 dispatch frames during exceptional shutdown. On
+  Windows the isolated worker runs Excel in a session-owned COM apartment so
+  it can release that apartment before waiting for Excel to exit.
+- Quit Excel directly after a failed workbook open and preserve the original
+  Excel error code in macro diagnostics.
+- Report Excel's Quit call duration, process exit wait, and total teardown
+  time in cleanup diagnostics. Macro attempt durations include startup and
+  shutdown, and the macro execution duration is available separately.
+- Retain late dialog events in macro diagnostics and report save or close
+  exceptions even when their message is empty.
+
 ## [1.5.0] - 2026-11-30
 
 ### Fixed

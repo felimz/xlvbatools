@@ -25,6 +25,10 @@ through `Project`; implementation subpackages are not an alternate public API.
   sentinel workbook keeps the owned instance alive, releases the application
   proxy before the sentinel proxy, and then invokes `Application.Quit` through
   the retained raw `IDispatch` interface before releasing it.
+- If Excel rejects the workbook during open, teardown suppresses events and
+  alerts, releases dispatch references retained by the exception, and calls
+  `Application.Quit` directly. It creates a sentinel only when closing a
+  target workbook.
 - Teardown waits for graceful Excel/VBE exit before targeted termination.
 - Graceful-exit waiting dispatches pending messages on the calling STA thread
   so COM callbacks can finish. Message batches are bounded, and a caller's

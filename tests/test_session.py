@@ -96,6 +96,28 @@ class TestSessionProperties:
         assert session.cleanup_result["force_terminated"] is False
 
     @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+    def test_exit_after_failed_open_suppresses_events_without_creating_a_workbook(self, monkeypatch):
+        from xlvbatools.core import session as session_module
+
+        application = _fake_excel(
+            Workbooks=SimpleNamespace(Add=lambda: pytest.fail("No target workbook to close")),
+            EnableEvents=True,
+            DisplayAlerts=True,
+            Quit=lambda: None,
+        )
+        session = session_module.ExcelSession("invalid.xlsm")
+        session.excel = application
+        session.excel_pid = 4242
+        monkeypatch.setattr(session_module, "is_process_running", lambda pid: False)
+
+        session.__exit__(ValueError, ValueError("open failed"), None)
+
+        assert not application.EnableEvents
+        assert not application.DisplayAlerts
+        assert session.cleanup_result["quit_requested"]
+        assert session.cleanup_result["exited_gracefully"]
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
     def test_quit_failure_is_reported_and_owned_cleanup_still_runs(self, monkeypatch):
         from xlvbatools.core import session as session_module
 
