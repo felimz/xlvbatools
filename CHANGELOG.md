@@ -6,6 +6,40 @@ All notable changes are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.5.7] - 2026-12-08
+
+### Fixed
+
+- Coordinate concurrent `Application.Quit` -> process-exit teardown across
+  parallel workers in the same Windows logon session using a bounded,
+  STA-pumping per-user Win32 named mutex (`ShutdownGate`,
+  `Local\xlvbatools-excel-shutdown-v1`, opt-out via
+  `XLVBA_SHUTDOWN_SERIALIZE=0`). Only the short post-close `Quit` -> exit
+  window is serialized (with a 4-second hold cap so a stalled instance never
+  head-of-line blocks sibling workers), eliminating concurrent `MsoAria.dll` /
+  per-user Office telemetry SQLite contention while keeping workbook opens,
+  macros, saves, and closes parallel.
+- Clear `Application.CutCopyMode = False` and mark non-saving workbooks
+  `Saved = True` defensively before `Workbook.Close(False)`, and explicitly
+  clear local COM proxies in `set_named_range` / `get_named_range`.
+- Pass `ignore_cleanup_errors=True` to the worker's `TemporaryDirectory` so a
+  transient antivirus or external file-scanner handle on `progress.json` during
+  temp cleanup cannot discard a completed operation's result.
+
+### Added
+
+- Add lightweight failure-triggered (and opt-in via
+  `XLVBA_SHUTDOWN_DIAGNOSTICS=1`) PID-scoped shutdown diagnostics in
+  `cleanup.details["shutdown_diagnostics"]` covering `xlvbatools` provenance,
+  request/worker/Excel PIDs and Win32 creation timestamps (guarding against PID
+  reuse), per-phase timings, COM-busy retry and HRESULT history, primitive
+  pre-teardown Excel state, `pythoncom` interface/gateway counts, owned visible
+  and hidden top-level windows, Wait Chain Traversal thread state, and bounded
+  x64 stack traces for the main thread and top blocked background threads right
+  before forced termination. Zero COM proxies are retained.
+- Add parallel shutdown unit, live Excel, and barrier stress regressions in
+  `tests/test_parallel_shutdown.py`.
+
 ## [1.5.6] - 2026-12-07
 
 ### Fixed

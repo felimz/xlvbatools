@@ -17,6 +17,8 @@ import time
 import uuid
 from typing import Any, Mapping
 
+from xlvbatools._version import __version__
+from xlvbatools.core._shutdown_diagnostics import utc_now_iso
 from xlvbatools.core.process import is_process_running, kill_process_by_pid
 from xlvbatools.core.protocol import WORKER_PROTOCOL_VERSION
 
@@ -146,7 +148,10 @@ def _execute_worker_request_once(
     }
     started = time.monotonic()
 
-    with tempfile.TemporaryDirectory(prefix="xlvba-worker-") as temp_dir:
+    with tempfile.TemporaryDirectory(
+        prefix="xlvba-worker-",
+        ignore_cleanup_errors=True,
+    ) as temp_dir:
         request_path = os.path.join(temp_dir, "request.json")
         result_path = os.path.join(temp_dir, "result.json")
         progress_path = os.path.join(temp_dir, "progress.json")
@@ -284,6 +289,16 @@ def _execute_worker_request_once(
         result["executor_pid"] = process.pid
         result.setdefault("elapsed_seconds", time.monotonic() - started)
         result["worker_exit"] = _worker_exit_report(process)
+        cleanup_map = result.get("cleanup")
+        if isinstance(cleanup_map, dict):
+            cleanup_details = cleanup_map.get("details")
+            if isinstance(cleanup_details, dict):
+                cleanup_details.setdefault("xlvbatools_version", __version__)
+                shutdown_diag = cleanup_details.get("shutdown_diagnostics")
+                if isinstance(shutdown_diag, dict):
+                    shutdown_diag.setdefault("request_id", request_id)
+                    shutdown_diag.setdefault("worker_pid", process.pid)
+                    shutdown_diag["worker_exit_utc"] = utc_now_iso()
         if not result.get("success") and "worker_output" not in result:
             try:
                 with open(log_path, encoding="utf-8", errors="replace") as handle:

@@ -11,7 +11,7 @@ caller.
 ## Install
 
 ```powershell
-python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.5.6/xlvbatools-1.5.6-py3-none-any.whl
+python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.5.7/xlvbatools-1.5.7-py3-none-any.whl
 ```
 
 Python 3.11 through 3.15 are supported. On Windows, use
@@ -19,6 +19,12 @@ Python 3.11 through 3.15 are supported. On Windows, use
 operations require desktop Excel on Windows. Source linting and source-code
 utilities do not require Excel.
 
+Version 1.5.7 coordinates concurrent `Application.Quit` teardown across parallel
+workers in the same Windows logon session to eliminate shared Office telemetry
+shutdown contention (`MsoAria.dll`), hardens worker temp-directory cleanup
+against transient file locks, and adds failure-triggered (and opt-in
+`XLVBA_SHUTDOWN_DIAGNOSTICS=1`) PID-scoped shutdown diagnostics with zero COM
+proxy retention.
 Version 1.5.6 fixes parallel Excel shutdown forced terminations by opening
 non-saving macro/workflow sessions read-only with `Notify=False`, retrying
 transient `RPC_E_CALL_REJECTED` responses during teardown, restoring immediate

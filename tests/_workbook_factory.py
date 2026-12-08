@@ -64,6 +64,32 @@ Public Sub RaiseMultilineError()
     Err.Raise vbObjectError + 100, "TestMacro", _
         "Diagnostic line one." & vbCrLf & "Diagnostic line two."
 End Sub
+Public Sub HeavyCalculateAndStage()
+    Dim idx As Long
+    Dim ws As Worksheet
+    Set ws = ThisWorkbook.Worksheets(1)
+    Application.EnableEvents = False
+    Application.ScreenUpdating = False
+    Application.Calculation = xlCalculationManual
+    For idx = 1 To 40
+        ws.Cells(idx, 4).Value = idx * 1.5 + ws.Range("C1").Value
+        ws.Cells(idx, 5).Formula = "=D" & CStr(idx) & "*2"
+    Next idx
+    Application.Calculation = xlCalculationAutomatic
+    Application.Calculate
+    Application.ScreenUpdating = True
+    Application.EnableEvents = True
+End Sub
+Public Function ReadStructuredSnapshot() As Variant
+    Dim snapshot(0 To 39) As Variant
+    Dim idx As Long
+    Dim ws As Worksheet
+    Set ws = ThisWorkbook.Worksheets(1)
+    For idx = 0 To 39
+        snapshot(idx) = ws.Cells(idx + 1, 5).Value
+    Next idx
+    ReadStructuredSnapshot = snapshot
+End Function
 '''
 
 BATCH_FILENAMES: dict[str, str] = {

@@ -21,7 +21,10 @@ logger = logging.getLogger(__name__)
 _SYNCHRONIZE = 0x00100000
 _PROCESS_TERMINATE = 0x0001
 _WAIT_OBJECT_0 = 0x00000000
+_WAIT_ABANDONED_0 = 0x00000080
+_WAIT_TIMEOUT = 0x00000102
 _QS_ALLINPUT = 0x04FF
+_SHUTDOWN_MUTEX_NAME = "Local\\xlvbatools-excel-shutdown-v1"
 
 _REAL_WINDLL = getattr(ctypes, "WinDLL", None)
 
@@ -35,6 +38,12 @@ def _configure_kernel32(kernel32):
     kernel32.WaitForSingleObject.restype = wintypes.DWORD
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CreateMutexW.argtypes = [
+        ctypes.c_void_p, wintypes.BOOL, ctypes.c_wchar_p,
+    ]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    kernel32.ReleaseMutex.restype = wintypes.BOOL
     return kernel32
 
 
@@ -235,3 +244,123 @@ def kill_process_by_pid(pid: int) -> bool:
         return int(kernel32.WaitForSingleObject(handle, 5000)) == _WAIT_OBJECT_0
     finally:
         kernel32.CloseHandle(handle)
+
+
+class ShutdownGate:
+    """Per-user Win32 named mutex coordinating concurrent Excel Quit teardown.
+
+    Multiple Excel instances exiting simultaneously contend on shared per-user
+    Office teardown state (including MsoAria / OTele SQLite telemetry and
+    Floodgate metadata). Acquiring this bounded, STA-pumping gate around the
+    Quit -> process-exit window serializes only that short teardown transition
+    while allowing all workbook work, saves, and closes to run in parallel.
+    """
+
+    def __init__(self, name: str = _SHUTDOWN_MUTEX_NAME) -> None:
+        self.name = name
+        self._handle: Optional[int] = None
+        self._acquired = False
+
+    def acquire(
+        self,
+        timeout: float,
+        *,
+        pump: Any = None,
+    ) -> dict[str, Any]:
+        """Acquire the per-user mutex within ``timeout`` seconds without raising."""
+        status: dict[str, Any] = {
+            "acquired": False,
+            "abandoned": False,
+            "timed_out": False,
+            "wait_seconds": 0.0,
+        }
+        if not IS_WINDOWS or timeout < 0:
+            return status
+
+        kernel32 = _get_kernel32()
+        started = time.monotonic()
+        try:
+            handle = kernel32.CreateMutexW(None, False, self.name)
+        except Exception as error:
+            status["error"] = f"{type(error).__name__}: {error}"
+            return status
+        if not handle:
+            status["error"] = f"CreateMutexW failed ({ctypes.get_last_error()})"
+            return status
+
+        self._handle = int(handle)
+        deadline = started + timeout
+        pump_active = callable(pump)
+        try:
+            while True:
+                remaining = max(0.0, deadline - time.monotonic())
+                slice_ms = max(0, int(min(0.1, remaining) * 1000))
+                if _user32 is not None and pump_active:
+                    res = wait_handle_or_message(self._handle, slice_ms)
+                else:
+                    res = int(kernel32.WaitForSingleObject(self._handle, slice_ms))
+
+                if res == _WAIT_OBJECT_0:
+                    self._acquired = True
+                    status["acquired"] = True
+                    status["wait_seconds"] = time.monotonic() - started
+                    return status
+                if res == _WAIT_ABANDONED_0:
+                    self._acquired = True
+                    status["acquired"] = True
+                    status["abandoned"] = True
+                    status["wait_seconds"] = time.monotonic() - started
+                    logger.debug(
+                        "Acquired abandoned Excel shutdown gate after prior worker termination"
+                    )
+                    return status
+                if res == 1 and pump_active:
+                    try:
+                        pump()
+                    except Exception:
+                        pump_active = False
+                    if time.monotonic() >= deadline:
+                        status["timed_out"] = True
+                        status["wait_seconds"] = time.monotonic() - started
+                        return status
+                    continue
+                if res == _WAIT_TIMEOUT:
+                    if pump_active:
+                        try:
+                            pump()
+                        except Exception:
+                            pump_active = False
+                    if time.monotonic() >= deadline:
+                        status["timed_out"] = True
+                        status["wait_seconds"] = time.monotonic() - started
+                        return status
+                    continue
+                status["error"] = f"Wait returned unexpected status {res:#x}"
+                status["wait_seconds"] = time.monotonic() - started
+                return status
+        except Exception as error:
+            status["error"] = f"{type(error).__name__}: {error}"
+            status["wait_seconds"] = time.monotonic() - started
+            return status
+
+    def release(self) -> None:
+        """Release the mutex if acquired and close its handle."""
+        if not IS_WINDOWS:
+            return
+        kernel32 = _get_kernel32()
+        handle = self._handle
+        acquired = self._acquired
+        self._handle = None
+        self._acquired = False
+        if not handle:
+            return
+        try:
+            if acquired:
+                kernel32.ReleaseMutex(handle)
+        except Exception:
+            pass
+        finally:
+            try:
+                kernel32.CloseHandle(handle)
+            except Exception:
+                pass

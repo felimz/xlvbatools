@@ -15,6 +15,8 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+from xlvbatools._version import __version__
+from xlvbatools.core._shutdown_diagnostics import get_process_times, utc_now_iso
 from xlvbatools.core.protocol import WORKER_PROTOCOL_VERSION
 
 
@@ -382,11 +384,27 @@ def main() -> int:
             "cleanup": {},
         }
 
+    worker_pid = os.getpid()
+    cleanup_map = result.get("cleanup")
+    if isinstance(cleanup_map, dict):
+        cleanup_details = cleanup_map.get("details")
+        if isinstance(cleanup_details, dict):
+            cleanup_details.setdefault("xlvbatools_version", __version__)
+            shutdown_diag = cleanup_details.get("shutdown_diagnostics")
+            if isinstance(shutdown_diag, dict):
+                shutdown_diag["request_id"] = request_id
+                shutdown_diag["worker_pid"] = worker_pid
+                worker_times = get_process_times(worker_pid)
+                if worker_times is not None:
+                    shutdown_diag["worker_creation_utc"] = worker_times["creation_utc"]
+                shutdown_diag["worker_result_write_utc"] = utc_now_iso()
+                shutdown_diag.setdefault("package_path", str(Path(__file__).resolve().parents[1]))
+
     result.update({
         "protocol_version": WORKER_PROTOCOL_VERSION,
         "request_id": request_id,
         "operation": operation,
-        "worker_pid": os.getpid(),
+        "worker_pid": worker_pid,
         "excel_pid": result.get("excel_pid") or reporter.value.get("excel_pid"),
         "elapsed_seconds": result.get(
             "elapsed_seconds", time.monotonic() - started,

@@ -43,7 +43,16 @@ import sys
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from xlvbatools._compat import IS_WINDOWS, require_windows
+from xlvbatools._version import __version__
+from xlvbatools.core._shutdown_diagnostics import (
+    collect_process_snapshot,
+    get_process_times,
+    shutdown_diagnostics_enabled,
+    shutdown_serialization_enabled,
+    utc_now_iso,
+)
 from xlvbatools.core.process import (
+    ShutdownGate,
     close_excel_gracefully,
     close_process_handle,
     is_excel_running,
@@ -66,13 +75,34 @@ _COM_BUSY_HRESULTS = frozenset({
 })
 
 
+def _extract_hresult(error: BaseException) -> Optional[int]:
+    """Return an integer COM HRESULT from an exception when available."""
+    hresult = getattr(error, "hresult", None)
+    if isinstance(hresult, int):
+        return hresult
+    args: tuple[Any, ...] = getattr(error, "args", ())
+    if len(args) > 0 and isinstance(args[0], int):
+        return args[0]
+    return None
+
+
 def _is_com_busy_error(error: BaseException) -> bool:
     """Return whether an exception is a transient COM busy/rejected HRESULT."""
-    hresult = getattr(error, "hresult", None)
-    if isinstance(hresult, int) and hresult in _COM_BUSY_HRESULTS:
-        return True
-    args: tuple[Any, ...] = getattr(error, "args", ())
-    return len(args) > 0 and isinstance(args[0], int) and args[0] in _COM_BUSY_HRESULTS
+    hresult = _extract_hresult(error)
+    return hresult is not None and hresult in _COM_BUSY_HRESULTS
+
+
+def _com_ref_counts() -> dict[str, int]:
+    """Return pywin32 COM interface and gateway counts without creating proxies."""
+    try:
+        import pythoncom
+
+        return {
+            "interfaces": int(pythoncom._GetInterfaceCount()),
+            "gateways": int(pythoncom._GetGatewayCount()),
+        }
+    except Exception:
+        return {}
 
 _ole32: Any = None
 if IS_WINDOWS:
@@ -204,6 +234,9 @@ class ExcelSession:
         self.wb = None
         self.watchdog = None
         self.excel_pid: Optional[int] = None
+        self.excel_main_tid: Optional[int] = None
+        self.excel_creation_filetime: Optional[int] = None
+        self.excel_creation_utc: Optional[str] = None
         self.cleanup_result: dict[str, Any] = {
             "pid": None, "quit_requested": False, "exited_gracefully": False,
             "force_terminated": False, "still_running": False,
@@ -279,11 +312,19 @@ class ExcelSession:
             win32gui.TranslateMessage(message)
             win32gui.DispatchMessage(message)
 
-    def _wait_for_excel_exit(self, timeout: float) -> bool:
+    def _wait_for_excel_exit(
+        self,
+        timeout: float,
+        *,
+        diagnostic_snapshots: Optional[dict[str, Any]] = None,
+        on_gate_release: Optional[Callable[[], None]] = None,
+        gate_hold_seconds: float = 4.0,
+    ) -> bool:
         """Observe process exit while allowing pending STA callbacks to finish."""
         if self.excel_pid is None:
             return False
-        deadline = time.monotonic() + timeout
+        started = time.monotonic()
+        deadline = started + timeout
         pump_messages = True
         use_handle_wait = (
             IS_WINDOWS
@@ -291,9 +332,39 @@ class ExcelSession:
             and time is _REAL_TIME
         )
         handle = open_process_sync_handle(self.excel_pid) if use_handle_wait else None
+        mid_wait_threshold = min(8.0, max(4.0, timeout * 0.5)) if timeout >= 4.0 else None
+        mid_wait_captured = False
+        gate_released = False
         try:
             while is_process_running(self.excel_pid):
-                remaining = deadline - time.monotonic()
+                now = time.monotonic()
+                elapsed = now - started
+                remaining = deadline - now
+                if (
+                    on_gate_release is not None
+                    and not gate_released
+                    and elapsed >= gate_hold_seconds
+                ):
+                    gate_released = True
+                    on_gate_release()
+                if (
+                    diagnostic_snapshots is not None
+                    and use_handle_wait
+                    and mid_wait_threshold is not None
+                    and not mid_wait_captured
+                    and elapsed >= mid_wait_threshold
+                ):
+                    mid_wait_captured = True
+                    diagnostic_snapshots["mid_wait"] = collect_process_snapshot(
+                        self.excel_pid,
+                        expected_creation_filetime=self.excel_creation_filetime,
+                        main_tid=self.excel_main_tid,
+                        include_wct=False,
+                        include_main_stack=False,
+                    )
+                    diagnostic_snapshots["mid_wait"]["elapsed_seconds"] = round(
+                        elapsed, 3,
+                    )
                 if remaining <= 0:
                     # Exit may race the deadline. Keep this final observation in
                     # the return value instead of losing it to a later PID probe.
@@ -348,9 +419,14 @@ class ExcelSession:
         self.phase = "workbook_open"
         try:
             import win32process
-            _, self.excel_pid = win32process.GetWindowThreadProcessId(self.excel.Hwnd)
+            main_tid, self.excel_pid = win32process.GetWindowThreadProcessId(self.excel.Hwnd)
             if not self.excel_pid:
                 raise RuntimeError("Excel returned an invalid process ID")
+            self.excel_main_tid = int(main_tid) if main_tid else None
+            proc_times = get_process_times(self.excel_pid)
+            if proc_times is not None:
+                self.excel_creation_filetime = proc_times["creation_filetime"]
+                self.excel_creation_utc = proc_times["creation_utc"]
             logger.info(f"Spawned Excel process with PID: {self.excel_pid}")
         except Exception as e:
             _release_dispatch_frames(e)
@@ -409,19 +485,111 @@ class ExcelSession:
         self.phase = "ready"
         return self
 
-    def _call_teardown_step(self, func: Callable[[], Any], *, retry_window: float) -> Any:
+    def _capture_pre_teardown_state(self) -> dict[str, Any]:
+        """Read primitive Excel/workbook flags without retaining any COM proxies."""
+        state: dict[str, Any] = {}
+        excel = self.excel
+        wb = self.wb
+        try:
+            if excel is not None:
+                for key, attr, coerce in (
+                    ("calculation", "Calculation", int),
+                    ("calculation_state", "CalculationState", int),
+                    ("screen_updating", "ScreenUpdating", bool),
+                    ("enable_events", "EnableEvents", bool),
+                    ("display_alerts", "DisplayAlerts", bool),
+                    ("interactive", "Interactive", bool),
+                    ("ready", "Ready", bool),
+                ):
+                    try:
+                        value = getattr(excel, attr)
+                        if value is not None:
+                            state[key] = coerce(value)
+                    except Exception:
+                        pass
+                workbooks = None
+                try:
+                    workbooks = excel.Workbooks
+                    count = getattr(workbooks, "Count", None)
+                    if count is not None:
+                        state["workbooks_count"] = int(count)
+                except Exception:
+                    pass
+                finally:
+                    workbooks = None
+            if wb is not None:
+                for key, attr in (("wb_saved", "Saved"), ("wb_read_only", "ReadOnly")):
+                    try:
+                        value = getattr(wb, attr)
+                        if value is not None:
+                            state[key] = bool(value)
+                    except Exception:
+                        pass
+        finally:
+            excel = None
+            wb = None
+        return state
+
+    def _call_teardown_step(
+        self,
+        func: Callable[[], Any],
+        *,
+        retry_window: float,
+        step_name: str = "",
+        retry_log: Optional[list[dict[str, Any]]] = None,
+    ) -> Any:
         """Invoke a COM teardown step, retrying briefly on transient COM busy."""
         deadline: Optional[float] = None
+        started: Optional[float] = None
+        attempts = 0
+        hresults: list[int] = []
         while True:
+            attempts += 1
             try:
-                return func()
+                result = func()
+                if attempts > 1 and retry_log is not None:
+                    retry_log.append({
+                        "step": step_name or "teardown",
+                        "attempts": attempts,
+                        "hresults": list(hresults),
+                        "retry_seconds": round(
+                            time.monotonic() - (started or time.monotonic()), 4,
+                        ),
+                        "succeeded": True,
+                    })
+                return result
             except Exception as error:
+                hresult = _extract_hresult(error)
                 if not _is_com_busy_error(error) or retry_window <= 0:
+                    if attempts > 1 and retry_log is not None:
+                        if hresult is not None:
+                            hresults.append(hresult)
+                        retry_log.append({
+                            "step": step_name or "teardown",
+                            "attempts": attempts,
+                            "hresults": list(hresults),
+                            "retry_seconds": round(
+                                time.monotonic() - (started or time.monotonic()), 4,
+                            ),
+                            "succeeded": False,
+                        })
                     raise
+                if hresult is not None:
+                    hresults.append(hresult)
+                now = time.monotonic()
                 if deadline is None:
-                    deadline = time.monotonic() + retry_window
-                remaining = deadline - time.monotonic()
+                    started = now
+                    deadline = now + retry_window
+                remaining = deadline - now
                 if remaining <= 0:
+                    if retry_log is not None:
+                        retry_log.append({
+                            "step": step_name or "teardown",
+                            "attempts": attempts,
+                            "hresults": list(hresults),
+                            "retry_seconds": round(now - (started or now), 4),
+                            "succeeded": False,
+                        })
                     raise
                 _release_dispatch_frames(error)
                 try:
@@ -432,9 +600,19 @@ class ExcelSession:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         shutdown_started = time.monotonic()
+        teardown_enter_utc = utc_now_iso()
+        verbose_diag = shutdown_diagnostics_enabled()
         details = self.cleanup_result.setdefault("details", {})
+        details["xlvbatools_version"] = __version__
+        phase_timings: dict[str, Any] = {}
+        retry_log: list[dict[str, Any]] = []
+        diagnostic_snapshots: dict[str, Any] = {}
+
         if exc_val is not None:
             _release_dispatch_frames(exc_val)
+
+        pre_teardown_state = self._capture_pre_teardown_state()
+
         # pywin32 wrappers can participate in cycles (especially VBE,
         # Names/RefersToRange, and pytest assertion temporaries). Finalize
         # those proxies while their Excel RPC server is still alive. Waiting
@@ -452,15 +630,26 @@ class ExcelSession:
         # Keep error text, not exception objects: their traceback frames can
         # retain Application/Workbook proxies and prevent Excel from exiting.
         close_error: Optional[str] = None
+        close_hresult: Optional[int] = None
         save_error: Optional[str] = None
+        save_hresult: Optional[int] = None
+        quit_error: Optional[str] = None
+        quit_hresult: Optional[int] = None
         shutdown_workbook = None
         sentinel_error: Optional[str] = None
         # Keep Excel alive while closing its last workbook and releasing its
         # proxies. A failed Open has no target to close or protect this way.
         if self.excel is not None:
+            sentinel_started = time.monotonic()
+
             def _prepare_sentinel() -> Any:
                 self.excel.EnableEvents = False
                 self.excel.DisplayAlerts = False
+                try:
+                    if hasattr(self.excel, "CutCopyMode"):
+                        self.excel.CutCopyMode = False
+                except Exception:
+                    pass
                 if self.wb is not None:
                     sentinel = self.excel.Workbooks.Add()
                     sentinel.Saved = True
@@ -469,118 +658,223 @@ class ExcelSession:
 
             try:
                 shutdown_workbook = self._call_teardown_step(
-                    _prepare_sentinel, retry_window=teardown_retry_window,
+                    _prepare_sentinel,
+                    retry_window=teardown_retry_window,
+                    step_name="prepare_sentinel",
+                    retry_log=retry_log,
                 )
             except Exception as error:
                 sentinel_error = f"{type(error).__name__}: {error}"
                 logger.warning(f"Error preparing Excel shutdown workbook: {sentinel_error}")
                 shutdown_workbook = None
+            finally:
+                phase_timings["sentinel_seconds"] = round(
+                    time.monotonic() - sentinel_started, 6,
+                )
         try:
             if self.wb is not None:
                 if self.save_on_exit and exc_type is None:
+                    save_started = time.monotonic()
                     try:
                         self.wb.Save()
                         logger.info("Workbook saved")
                     except Exception as e:
                         save_error = str(e) or type(e).__name__
+                        save_hresult = _extract_hresult(e)
                         logger.error(f"Error saving workbook: {e}")
-                self._call_teardown_step(
-                    lambda: self.wb.Close(False), retry_window=teardown_retry_window,
-                )
+                    finally:
+                        phase_timings["workbook_save_seconds"] = round(
+                            time.monotonic() - save_started, 6,
+                        )
+                else:
+                    try:
+                        if hasattr(self.wb, "Saved"):
+                            self.wb.Saved = True
+                    except Exception:
+                        pass
+                close_started = time.monotonic()
+                try:
+                    self._call_teardown_step(
+                        lambda: self.wb.Close(False),
+                        retry_window=teardown_retry_window,
+                        step_name="workbook_close",
+                        retry_log=retry_log,
+                    )
+                finally:
+                    phase_timings["workbook_close_seconds"] = round(
+                        time.monotonic() - close_started, 6,
+                    )
                 pid_suffix = f" (PID: {self.excel_pid})" if self.excel_pid else ""
                 logger.info(f"Workbook closed{pid_suffix}")
         except Exception as e:
             close_error = str(e) or type(e).__name__
+            close_hresult = _extract_hresult(e)
             logger.warning(f"Error closing workbook: {e}")
         finally:
             self.wb = None
             gc.collect()
 
+        # Coordinate the Application.Quit -> process-exit window across
+        # concurrent xlvbatools workers on the same Windows logon session so
+        # exiting Excel processes do not contend on shared per-user Office
+        # teardown state (MsoAria / OTele SQLite telemetry and Floodgate).
+        use_native_gate = (
+            IS_WINDOWS
+            and self.excel_pid is not None
+            and self.exit_grace_period > 0
+            and is_process_running is _REAL_IS_PROCESS_RUNNING
+            and time is _REAL_TIME
+            and shutdown_serialization_enabled()
+        )
+        gate: Optional[ShutdownGate] = ShutdownGate() if use_native_gate else None
+        gate_status: Optional[dict[str, Any]] = None
+        if gate is not None:
+            gate_timeout = min(15.0, max(5.0, self.exit_grace_period * 0.75))
+            gate_status = gate.acquire(
+                gate_timeout,
+                pump=self._pump_shutdown_messages,
+            )
+            phase_timings["shutdown_gate_wait_seconds"] = round(
+                float(gate_status.get("wait_seconds", 0.0)), 6,
+            )
+
         quit_requested = False
         shutdown_method = None
-        # Excel's SDI HWND belongs to a workbook window. WM_CLOSE can close
-        # that window without quitting the automation server, and posting
-        # WM_QUIT to its thread bypasses Excel's application shutdown path.
-        # Release child proxies while the sentinel keeps the server alive,
-        # then explicitly quit the owned Application before releasing COM.
-        quit_dispatch = None
-        if self.excel is not None:
-            try:
-                # Retain only IDispatch for the final call. The dynamic wrapper
-                # also owns type-info proxies that can raise native RPC errors
-                # if finalized after Quit has disconnected the Excel server.
-                quit_dispatch = self.excel._oleobj_
-                quit_dispid = self._call_teardown_step(
-                    lambda: quit_dispatch.GetIDsOfNames("Quit"),
-                    retry_window=teardown_retry_window,
-                )
-                self.excel = None
-                gc.collect()
-                gc.collect()
-                shutdown_workbook = None
-                gc.collect()
-                gc.collect()
-                quit_started = time.monotonic()
+        com_refs_before_uninit: dict[str, int] = {}
+        com_refs_after_uninit: dict[str, int] = {}
+        exited_gracefully = False
+        exit_wait_seconds: Optional[float] = None
+        excel_exit_utc: Optional[str] = None
+        try:
+            # Excel's SDI HWND belongs to a workbook window. WM_CLOSE can close
+            # that window without quitting the automation server, and posting
+            # WM_QUIT to its thread bypasses Excel's application shutdown path.
+            # Release child proxies while the sentinel keeps the server alive,
+            # then explicitly quit the owned Application before releasing COM.
+            quit_dispatch = None
+            if self.excel is not None:
                 try:
-                    self._call_teardown_step(
-                        lambda: quit_dispatch.Invoke(quit_dispid, 0, 1, 0),
+                    # Retain only IDispatch for the final call. The dynamic wrapper
+                    # also owns type-info proxies that can raise native RPC errors
+                    # if finalized after Quit has disconnected the Excel server.
+                    quit_dispatch = self.excel._oleobj_
+                    quit_dispid = self._call_teardown_step(
+                        lambda: quit_dispatch.GetIDsOfNames("Quit"),
                         retry_window=teardown_retry_window,
+                        step_name="quit_dispid",
+                        retry_log=retry_log,
                     )
-                finally:
-                    details["quit_call_seconds"] = time.monotonic() - quit_started
-                quit_requested = True
-                shutdown_method = "application_quit_after_ordered_com_release"
-            except Exception as error:
-                self.cleanup_result.setdefault("details", {})["shutdown_quit_error"] = (
-                    f"{type(error).__name__}: {error}"
-                )
-                logger.warning(f"Error quitting Excel: {error}")
-            finally:
-                if shutdown_workbook is not None:
+                    self.excel = None
+                    gc.collect()
+                    gc.collect()
                     shutdown_workbook = None
-                self.excel = None
-                quit_dispatch = None
-                gc.collect()
-                gc.collect()
+                    gc.collect()
+                    gc.collect()
+                    quit_started = time.monotonic()
+                    try:
+                        self._call_teardown_step(
+                            lambda: quit_dispatch.Invoke(quit_dispid, 0, 1, 0),
+                            retry_window=teardown_retry_window,
+                            step_name="application_quit",
+                            retry_log=retry_log,
+                        )
+                    finally:
+                        details["quit_call_seconds"] = time.monotonic() - quit_started
+                        phase_timings["quit_call_seconds"] = round(
+                            details["quit_call_seconds"], 6,
+                        )
+                    quit_requested = True
+                    shutdown_method = "application_quit_after_ordered_com_release"
+                except Exception as error:
+                    quit_error = f"{type(error).__name__}: {error}"
+                    quit_hresult = _extract_hresult(error)
+                    self.cleanup_result.setdefault("details", {})["shutdown_quit_error"] = (
+                        quit_error
+                    )
+                    logger.warning(f"Error quitting Excel: {error}")
+                finally:
+                    if shutdown_workbook is not None:
+                        shutdown_workbook = None
+                    self.excel = None
+                    quit_dispatch = None
+                    gc.collect()
+                    gc.collect()
 
-        if sentinel_error is not None:
-            details = self.cleanup_result.setdefault("details", {})
-            details["shutdown_sentinel_error"] = sentinel_error
-        elif shutdown_method is not None:
-            details = self.cleanup_result.setdefault("details", {})
-            details["shutdown_method"] = shutdown_method
+            if sentinel_error is not None:
+                details = self.cleanup_result.setdefault("details", {})
+                details["shutdown_sentinel_error"] = sentinel_error
+            elif shutdown_method is not None:
+                details = self.cleanup_result.setdefault("details", {})
+                details["shutdown_method"] = shutdown_method
 
-        self.cleanup_result.update({"pid": self.excel_pid, "quit_requested": quit_requested})
+            self.cleanup_result.update({"pid": self.excel_pid, "quit_requested": quit_requested})
 
-        # Release this session's COM apartment before waiting for the out-of-
-        # process Excel server. When the caller owns the apartment, retain its
-        # ownership but still ask pywin32 to release unused COM libraries.
-        # Waiting first can leave Excel alive until the grace deadline even
-        # though Workbook.Close and Application.Quit both succeeded.
-        gc.collect()
-        gc.collect()
-        if self._com_initialized:
-            self._uninitialize_com()
-        else:
-            try:
-                import pythoncom
-                pythoncom.CoFreeUnusedLibraries()
-            except Exception:
-                pass
+            # Release this session's COM apartment before waiting for the out-of-
+            # process Excel server. When the caller owns the apartment, retain its
+            # ownership but still ask pywin32 to release unused COM libraries.
+            # Waiting first can leave Excel alive until the grace deadline even
+            # though Workbook.Close and Application.Quit both succeeded.
+            gc.collect()
+            gc.collect()
+            com_refs_before_uninit = _com_ref_counts()
+            uninit_started = time.monotonic()
+            if self._com_initialized:
+                self._uninitialize_com()
+            else:
+                try:
+                    import pythoncom
+                    pythoncom.CoFreeUnusedLibraries()
+                except Exception:
+                    pass
+            phase_timings["com_uninit_seconds"] = round(
+                time.monotonic() - uninit_started, 6,
+            )
+            com_refs_after_uninit = _com_ref_counts()
 
-        if self.excel_pid is not None:
-            wait_started = time.monotonic()
-            exited_gracefully = self._wait_for_excel_exit(self.exit_grace_period)
-            details["grace_period_seconds"] = self.exit_grace_period
-            details["exit_wait_seconds"] = time.monotonic() - wait_started
-            self.cleanup_result["exited_gracefully"] = exited_gracefully
-            if not exited_gracefully and self.terminate_owned_process:
-                logger.warning(f"Excel PID {self.excel_pid} did not exit; terminating the owned process")
-                self.cleanup_result["force_terminated"] = kill_process_by_pid(self.excel_pid)
-                self._wait_for_excel_exit(max(1.0, self.exit_grace_period))
-            self.cleanup_result["still_running"] = is_process_running(self.excel_pid)
-            if self.cleanup_result["still_running"]:
-                logger.error(f"Cleanup failed: owned Excel PID {self.excel_pid} is still running")
+            if self.excel_pid is not None:
+                wait_started = time.monotonic()
+                exited_gracefully = self._wait_for_excel_exit(
+                    self.exit_grace_period,
+                    diagnostic_snapshots=diagnostic_snapshots,
+                    on_gate_release=gate.release if gate is not None else None,
+                    gate_hold_seconds=min(4.0, self.exit_grace_period),
+                )
+                if gate is not None:
+                    gate.release()
+                exit_wait_seconds = time.monotonic() - wait_started
+                details["grace_period_seconds"] = self.exit_grace_period
+                details["exit_wait_seconds"] = exit_wait_seconds
+                phase_timings["exit_wait_seconds"] = round(exit_wait_seconds, 6)
+                if self.exit_grace_period > 0:
+                    phase_timings["grace_utilization_ratio"] = round(
+                        exit_wait_seconds / self.exit_grace_period, 4,
+                    )
+                self.cleanup_result["exited_gracefully"] = exited_gracefully
+                if not exited_gracefully:
+                    use_native_probe = (
+                        IS_WINDOWS
+                        and is_process_running is _REAL_IS_PROCESS_RUNNING
+                        and time is _REAL_TIME
+                    )
+                    if use_native_probe:
+                        diagnostic_snapshots["pre_terminate"] = collect_process_snapshot(
+                            self.excel_pid,
+                            expected_creation_filetime=self.excel_creation_filetime,
+                            main_tid=self.excel_main_tid,
+                            include_wct=True,
+                            include_main_stack=True,
+                        )
+                    if self.terminate_owned_process:
+                        logger.warning(f"Excel PID {self.excel_pid} did not exit; terminating the owned process")
+                        self.cleanup_result["force_terminated"] = kill_process_by_pid(self.excel_pid)
+                        self._wait_for_excel_exit(max(1.0, self.exit_grace_period))
+                excel_exit_utc = utc_now_iso()
+                self.cleanup_result["still_running"] = is_process_running(self.excel_pid)
+                if self.cleanup_result["still_running"]:
+                    logger.error(f"Cleanup failed: owned Excel PID {self.excel_pid} is still running")
+        finally:
+            if gate is not None:
+                gate.release()
 
         # Application.Quit can return before Excel/VBE posts its final modal
         # shutdown prompt. Keep the PID-scoped watchdog alive throughout the
@@ -597,7 +891,60 @@ class ExcelSession:
             self.cleanup_result["workbook_close_error"] = close_error
         if save_error is not None:
             self.cleanup_result["workbook_save_error"] = save_error
-        details["shutdown_seconds"] = time.monotonic() - shutdown_started
+
+        shutdown_seconds = time.monotonic() - shutdown_started
+        details["shutdown_seconds"] = shutdown_seconds
+        phase_timings["shutdown_seconds"] = round(shutdown_seconds, 6)
+
+        if gate_status is not None and (
+            verbose_diag
+            or float(gate_status.get("wait_seconds", 0.0)) >= 0.005
+            or gate_status.get("timed_out")
+            or gate_status.get("abandoned")
+            or gate_status.get("error")
+        ):
+            details["shutdown_gate"] = gate_status
+        if retry_log:
+            details["teardown_retries"] = retry_log
+
+        should_attach_diagnostics = bool(
+            verbose_diag
+            or (self.excel_pid is not None and not exited_gracefully)
+            or self.cleanup_result.get("force_terminated")
+            or self.cleanup_result.get("still_running")
+            or close_error is not None
+            or save_error is not None
+            or sentinel_error is not None
+            or quit_error is not None
+            or bool(retry_log)
+            or (exit_wait_seconds is not None and exit_wait_seconds >= 8.0)
+        )
+        if should_attach_diagnostics:
+            hresults_summary = {
+                key: value
+                for key, value in (
+                    ("workbook_save_hresult", save_hresult),
+                    ("workbook_close_hresult", close_hresult),
+                    ("shutdown_quit_hresult", quit_hresult),
+                )
+                if value is not None
+            }
+            details["shutdown_diagnostics"] = {
+                "xlvbatools_version": __version__,
+                "excel_pid": self.excel_pid,
+                "excel_main_tid": self.excel_main_tid,
+                "excel_creation_utc": self.excel_creation_utc,
+                "teardown_enter_utc": teardown_enter_utc,
+                "excel_exit_utc": excel_exit_utc,
+                "timings": phase_timings,
+                "pre_teardown_excel_state": pre_teardown_state,
+                "com_refs_before_uninit": com_refs_before_uninit,
+                "com_refs_after_uninit": com_refs_after_uninit,
+                "hresults": hresults_summary,
+                "teardown_retries": retry_log,
+                "shutdown_gate": gate_status,
+                "process_snapshots": diagnostic_snapshots,
+            }
         return False  # Don't suppress exceptions
 
     def save(self) -> None:
@@ -786,8 +1133,11 @@ class ExcelSession:
 
     def set_named_range(self, name: str, value, strict: bool = False) -> bool:
         """Set a named range value. Returns True on success."""
+        name_obj = None
+        rng = None
         try:
-            rng = self.wb.Names(name).RefersToRange
+            name_obj = self.wb.Names(name)
+            rng = name_obj.RefersToRange
             rng.Value = value
             logger.info(f"Set {name} = {value}")
             return True
@@ -796,10 +1146,20 @@ class ExcelSession:
                 raise KeyError(f"Could not set named range '{name}': {e}") from e
             logger.warning(f"Could not set named range '{name}': {e}")
             return False
+        finally:
+            rng = None
+            name_obj = None
 
     def get_named_range(self, name: str, default=None):
-        """Get a named range value. Returns default if not found."""
+        """Read a named range value, returning ``default`` if absent."""
+        name_obj = None
+        rng = None
         try:
-            return self.wb.Names(name).RefersToRange.Value
+            name_obj = self.wb.Names(name)
+            rng = name_obj.RefersToRange
+            return rng.Value
         except Exception:
             return default
+        finally:
+            rng = None
+            name_obj = None

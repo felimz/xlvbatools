@@ -45,6 +45,22 @@ through `Project`; implementation subpackages are not an alternate public API.
 - Teardown retries transient COM-busy responses (`RPC_E_CALL_REJECTED` and
   `RPC_E_SERVERCALL_RETRYLATER`) within a bounded window while pumping STA
   messages and releasing dispatch frames before deciding whether `Quit` failed.
+- Concurrent workers in the same Windows logon session coordinate the short
+  post-close `Application.Quit` -> process-exit window through a bounded,
+  STA-pumping per-user Win32 named mutex (`Local\xlvbatools-excel-shutdown-v1`,
+  disable with `XLVBA_SHUTDOWN_SERIALIZE=0`). The gate is released on process
+  exit or after 4 seconds, eliminating parallel `MsoAria.dll` / Office
+  telemetry teardown contention without serializing workbook work or letting a
+  single stalled process block siblings.
+- Slow or unclean shutdowns (and opt-in `XLVBA_SHUTDOWN_DIAGNOSTICS=1` runs)
+  attach PID-scoped Win32 diagnostics (`cleanup.details["shutdown_diagnostics"]`)
+  recording process creation timestamps, per-phase timings, COM retry/HRESULT
+  history, primitive pre-teardown Excel state, `pythoncom` reference counts,
+  owned visible and hidden windows, Wait Chain Traversal state, and bounded x64
+  stack frames before forced termination while retaining zero COM proxies.
+- Worker scratch-directory cleanup tolerates transient external scanner locks
+  (`ignore_cleanup_errors=True`) so a completed result is never discarded by
+  temporary file removal.
 - A natural exit observed at the grace deadline is retained in the cleanup
   report. The existing grace period and forced-termination rejection remain
   unchanged.

@@ -421,3 +421,38 @@ teardown and write-lock contention on `save=False` sessions):
   screenshots): **20/20 passed**, 0 forced terminations (`6.28s` max exit wait);
 - all 32 live Excel acceptance tests passing in parallel (`--workers 3`) with
   zero forced terminations and zero native COM finalizer diagnostics.
+
+## v1.5.7 validation record
+
+The `v1.5.7` patch release coordinates concurrent `Application.Quit` ->
+process-exit teardown across parallel workers on the same Windows logon session
+(`ShutdownGate`) to eliminate shared per-user Office telemetry (`MsoAria.dll` /
+`OTele\excel.exe.db`) shutdown contention, hardens worker temp-directory
+cleanup against transient file locks, and adds failure-triggered (and opt-in
+`XLVBA_SHUTDOWN_DIAGNOSTICS=1`) PID-scoped shutdown diagnostics:
+
+- clean Ruff (`ruff check src tests scripts`), full-package
+  `mypy src/xlvbatools` (60 source files, zero issues), documentation/template
+  parity, and 517 passing offline tests (71.20% coverage);
+- PEP 517 build-isolated distribution contract test passing in a clean consumer
+  environment;
+- all 36 live Excel acceptance tests passing in parallel (`--workers 3`,
+  243.2 seconds) and all 7 lifecycle stress tests passing in parallel
+  (`--profile release --workers 3`, 166.0 seconds) with zero forced
+  terminations and zero native COM finalizer diagnostics, including new
+  regressions for concurrent identical-basename copies, unique basenames,
+  shared read-only workbooks, mixed saving/failing/compile-modal sessions
+  alongside an untouched unrelated Excel instance, opt-in diagnostics, and
+  simultaneous-`Quit` barrier waves;
+- controlled 3-worker simultaneous-`Quit` barrier A/B comparison dropping
+  teardown contention spikes (`> 3.5s`) from 11/12 unserialized waves
+  (`4.71–5.86s` max) to 0/18 serialized exits (`2.495s` median, `2.850s` max);
+- downstream 3-worker parallel qualification against the packaged candidate
+  wheel passing 131/131 audited workflows across 20 consecutive 3-worker
+  focused rounds (60 ops, `2.520s` median, `2.830s` max), serial control
+  (3 ops), and two complete engineering qualification runs (38/38 tests each,
+  34 ops each) with zero forced terminations and zero surviving owned PIDs.
+  An earlier candidate wheel before the 4-second gate hold cap observed one
+  isolated Office-internal `WaitForMultipleObjectsEx` stall (`20.004s`, zero
+  leaked Python COM interfaces, `XLMAIN` already destroyed) while
+  `ShutdownGate` prevented any cascade to sibling workers.
