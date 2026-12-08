@@ -157,6 +157,7 @@ def lint_workbook(
             wb_path,
             visible=False,
             save_on_exit=False,
+            read_only=True,
             allow_workbook_events=False,
             allow_macro_execution=compile_test,
         )

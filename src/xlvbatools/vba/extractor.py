@@ -52,7 +52,7 @@ def list_components(workbook_path: str, *, _session=None) -> list[dict]:
 
     session_context = (
         nullcontext(_session) if _session is not None
-        else ExcelSession(wb_path, visible=False, save_on_exit=False)
+        else ExcelSession(wb_path, visible=False, save_on_exit=False, read_only=True)
     )
     with session_context as session:
         vb_project = None
@@ -94,7 +94,7 @@ def extract_component(
 
     session_context = (
         nullcontext(_session) if _session is not None
-        else ExcelSession(wb_path, visible=False, save_on_exit=False)
+        else ExcelSession(wb_path, visible=False, save_on_exit=False, read_only=True)
     )
     with session_context as session:
         vb_project = None
@@ -151,7 +151,7 @@ def extract_all(
 
         session_context = (
             nullcontext(_session) if _session is not None
-            else ExcelSession(wb_path, visible=False, save_on_exit=False)
+            else ExcelSession(wb_path, visible=False, save_on_exit=False, read_only=True)
         )
         with session_context as session:
             vb_project = None

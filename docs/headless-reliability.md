@@ -36,9 +36,15 @@ through `Project`; implementation subpackages are not an alternate public API.
   bounded, and a caller's `WM_QUIT` message is reposted with its original exit
   code. Caller-owned COM initialization is preserved.
 - Excel's configured post-open initialization settle interval (`init_delay`,
-  default 1.5 seconds) overlaps real session work on successful opens and
-  completes any remaining settle budget before `Application.Quit` on quick-exit
-  and rejected-open sessions.
+  default 1.5 seconds) runs immediately after `Workbooks.Open` returns or
+  raises while Excel's main STA thread is idle.
+- `Workbooks.Open` always passes `Notify=False`, and non-saving macro and
+  workflow runs (`save=False`) open workbooks with `ReadOnly=True` so
+  concurrent workers reading the same workbook never contend on exclusive write
+  locks or async file-availability notifications.
+- Teardown retries transient COM-busy responses (`RPC_E_CALL_REJECTED` and
+  `RPC_E_SERVERCALL_RETRYLATER`) within a bounded window while pumping STA
+  messages and releasing dispatch frames before deciding whether `Quit` failed.
 - A natural exit observed at the grace deadline is retained in the cleanup
   report. The existing grace period and forced-termination rejection remain
   unchanged.

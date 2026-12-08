@@ -16,8 +16,9 @@ The watchdog:
 
 1. enumerates top-level Win32 dialog windows;
 2. maps each window to a process with `GetWindowThreadProcessId`;
-3. accepts all visible `#32770` dialogs owned by the worker's exact Excel PID
-   (including custom `MsgBox` titles and localized Office prompts);
+3. accepts all visible modal dialogs owned by the worker's exact Excel PID
+   (standard `#32770` dialogs, Excel SDM `bosa_sdm_XL*` dialogs, and Office
+   `NUIDialog` prompts, including custom `MsgBox` titles and localized prompts);
 4. reads child text with bounded `WM_GETTEXTLENGTH` and `WM_GETTEXT` calls;
 5. falls back to `GetWindowTextW` when needed;
 6. preserves multiline text, control metadata, and event sequence.

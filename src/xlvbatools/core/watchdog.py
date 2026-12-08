@@ -57,6 +57,8 @@ WM_CANCELMODE = 0x001F
 BM_CLICK = 0x00F5
 SW_HIDE = 0
 DIALOG_CLASS = "#32770"
+OFFICE_MODAL_CLASSES = frozenset({DIALOG_CLASS, "NUIDialog"})
+EXCEL_SDM_CLASS_PREFIX = "bosa_sdm_XL"
 MSO_CONTROL_BUTTON = 1
 VBE_COMPILE_CONTROL_ID = 578
 
@@ -751,11 +753,17 @@ class DialogWatchdog:
                 if self.hide_vbe_main_window and _is_vbe_main_window(title, cls):
                     vbe_hwnds.append(hwnd)
                     return True
-                # When PID-scoped, every visible #32770 modal dialog owned by
-                # our Excel process can block COM (including custom MsgBox
-                # titles and localized Office dialogs).
-                if cls == DIALOG_CLASS and (
-                    self.target_pid is not None or self._is_excel_dialog(title)
+                # When PID-scoped, every visible modal dialog owned by our
+                # Excel process can block COM (standard #32770 dialogs,
+                # Excel SDM dialogs such as bosa_sdm_XL9 "File in Use", and
+                # Office NUIDialog prompts).
+                is_modal_class = (
+                    cls in OFFICE_MODAL_CLASSES
+                    or cls.startswith(EXCEL_SDM_CLASS_PREFIX)
+                )
+                if (
+                    (self.target_pid is not None and is_modal_class)
+                    or (cls == DIALOG_CLASS and self._is_excel_dialog(title))
                 ):
                     visible_dialog_hwnds.add(hwnd)
                     if hwnd not in self._seen_hwnds:

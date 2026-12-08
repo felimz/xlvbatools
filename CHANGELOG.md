@@ -6,6 +6,26 @@ All notable changes are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.5.6] - 2026-12-07
+
+### Fixed
+
+- Open non-saving `Project.workflow(..., save=False)`, `Project.run(...,
+  save=False)`, and standalone read-only inspection/VBA sessions with
+  `ReadOnly=True`, and pass `Notify=False` to every `Workbooks.Open` call so
+  parallel workers reading the same workbook never contend on `~$` write locks
+  or async file-availability notifications.
+- Retry transient COM-busy errors (`RPC_E_CALL_REJECTED` and
+  `RPC_E_SERVERCALL_RETRYLATER`) within a bounded window during Excel teardown
+  (sentinel setup, `Workbook.Close`, and `Application.Quit`) while pumping STA
+  messages and releasing dispatch frames, preventing forced terminations after
+  completed workflows.
+- Restore immediate post-`Workbooks.Open` `init_delay` settling so Excel's main
+  STA thread drains Office background startup callbacks before VBA/COM calls
+  start.
+- Extend PID-scoped `DialogWatchdog` modal detection to cover Excel SDM
+  (`bosa_sdm_XL*`) and Office `NUIDialog` dialogs in addition to `#32770`.
+
 ## [1.5.5] - 2026-12-05
 
 ### Fixed

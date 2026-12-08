@@ -60,6 +60,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _REAL_IS_PROCESS_RUNNING = is_process_running
 _REAL_TIME = time
+_COM_BUSY_HRESULTS = frozenset({
+    -2147418111,  # RPC_E_CALL_REJECTED (0x80010001)
+    -2147417846,  # RPC_E_SERVERCALL_RETRYLATER (0x8001010A)
+})
+
+
+def _is_com_busy_error(error: BaseException) -> bool:
+    """Return whether an exception is a transient COM busy/rejected HRESULT."""
+    hresult = getattr(error, "hresult", None)
+    if isinstance(hresult, int) and hresult in _COM_BUSY_HRESULTS:
+        return True
+    args: tuple[Any, ...] = getattr(error, "args", ())
+    return len(args) > 0 and isinstance(args[0], int) and args[0] in _COM_BUSY_HRESULTS
 
 _ole32: Any = None
 if IS_WINDOWS:
@@ -198,7 +211,6 @@ class ExcelSession:
         self.phase = "session_start"
         self._com_initialized = False
         self._com_thread_id: Optional[int] = None
-        self._open_completed_at: Optional[float] = None
 
     @staticmethod
     def _thread_has_com_apartment() -> bool:
@@ -369,26 +381,21 @@ class ExcelSession:
             self.excel.EnableEvents = self.allow_workbook_events
             self.excel.AskToUpdateLinks = False
             self.excel.AutomationSecurity = 1 if self.allow_macro_execution else 3
-            open_failed = False
             try:
                 self.wb = self.excel.Workbooks.Open(
                     self.workbook_path,
                     UpdateLinks=0,
                     ReadOnly=self.read_only,
+                    Notify=False,
                     AddToMru=False,
                     IgnoreReadOnlyRecommended=True,
                 )
-                self._open_completed_at = time.monotonic()
-            except Exception:
-                open_failed = True
-                raise
             finally:
-                # Office can still be initializing background services when Open
-                # rejects a workbook quickly (VAL-02). Honor full init_delay
-                # immediately on a rejected open; on a successful open, defer
-                # any remaining settle budget until __exit__ so real work
-                # overlaps Office initialization without losing settle safety.
-                if open_failed and self.init_delay > 0:
+                # Office queues background startup callbacks during Workbooks.Open
+                # (VAL-02) that need Excel's main STA thread to be idle to finish.
+                # Always honor init_delay immediately after Open returns or raises
+                # before heavy VBA/COM work or Quit begins.
+                if self.init_delay > 0:
                     time.sleep(self.init_delay)
         except Exception:
             self.__exit__(*sys.exc_info())
@@ -402,6 +409,27 @@ class ExcelSession:
         self.phase = "ready"
         return self
 
+    def _call_teardown_step(self, func: Callable[[], Any], *, retry_window: float) -> Any:
+        """Invoke a COM teardown step, retrying briefly on transient COM busy."""
+        deadline: Optional[float] = None
+        while True:
+            try:
+                return func()
+            except Exception as error:
+                if not _is_com_busy_error(error) or retry_window <= 0:
+                    raise
+                if deadline is None:
+                    deadline = time.monotonic() + retry_window
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                _release_dispatch_frames(error)
+                try:
+                    self._pump_shutdown_messages()
+                except Exception:
+                    pass
+                time.sleep(min(0.1, remaining))
+
     def __exit__(self, exc_type, exc_val, exc_tb):
         shutdown_started = time.monotonic()
         details = self.cleanup_result.setdefault("details", {})
@@ -413,14 +441,13 @@ class ExcelSession:
         # until after Workbook.Close/Application.Quit produces misleading
         # 0x800706ba finalizer diagnostics even when cleanup succeeds.
         gc.collect()
+        gc.collect()
 
-        # If the session exited quickly after Workbooks.Open, honor the
-        # remaining post-Open settle interval before tearing down Excel so
-        # Office background services finish initializing cleanly.
-        if self.excel is not None and self._open_completed_at is not None and self.init_delay > 0:
-            remaining_settle = self.init_delay - (time.monotonic() - self._open_completed_at)
-            if remaining_settle > 0:
-                time.sleep(remaining_settle)
+        teardown_retry_window = (
+            min(5.0, max(1.0, self.exit_grace_period / 4.0))
+            if self.exit_grace_period > 0
+            else 0.0
+        )
 
         # Keep error text, not exception objects: their traceback frames can
         # retain Application/Workbook proxies and prevent Excel from exiting.
@@ -431,12 +458,19 @@ class ExcelSession:
         # Keep Excel alive while closing its last workbook and releasing its
         # proxies. A failed Open has no target to close or protect this way.
         if self.excel is not None:
-            try:
+            def _prepare_sentinel() -> Any:
                 self.excel.EnableEvents = False
                 self.excel.DisplayAlerts = False
                 if self.wb is not None:
-                    shutdown_workbook = self.excel.Workbooks.Add()
-                    shutdown_workbook.Saved = True
+                    sentinel = self.excel.Workbooks.Add()
+                    sentinel.Saved = True
+                    return sentinel
+                return None
+
+            try:
+                shutdown_workbook = self._call_teardown_step(
+                    _prepare_sentinel, retry_window=teardown_retry_window,
+                )
             except Exception as error:
                 sentinel_error = f"{type(error).__name__}: {error}"
                 logger.warning(f"Error preparing Excel shutdown workbook: {sentinel_error}")
@@ -450,7 +484,9 @@ class ExcelSession:
                     except Exception as e:
                         save_error = str(e) or type(e).__name__
                         logger.error(f"Error saving workbook: {e}")
-                self.wb.Close(False)
+                self._call_teardown_step(
+                    lambda: self.wb.Close(False), retry_window=teardown_retry_window,
+                )
                 pid_suffix = f" (PID: {self.excel_pid})" if self.excel_pid else ""
                 logger.info(f"Workbook closed{pid_suffix}")
         except Exception as e:
@@ -474,7 +510,10 @@ class ExcelSession:
                 # also owns type-info proxies that can raise native RPC errors
                 # if finalized after Quit has disconnected the Excel server.
                 quit_dispatch = self.excel._oleobj_
-                quit_dispid = quit_dispatch.GetIDsOfNames("Quit")
+                quit_dispid = self._call_teardown_step(
+                    lambda: quit_dispatch.GetIDsOfNames("Quit"),
+                    retry_window=teardown_retry_window,
+                )
                 self.excel = None
                 gc.collect()
                 gc.collect()
@@ -483,7 +522,10 @@ class ExcelSession:
                 gc.collect()
                 quit_started = time.monotonic()
                 try:
-                    quit_dispatch.Invoke(quit_dispid, 0, 1, 0)  # DISPATCH_METHOD, no result
+                    self._call_teardown_step(
+                        lambda: quit_dispatch.Invoke(quit_dispid, 0, 1, 0),
+                        retry_window=teardown_retry_window,
+                    )
                 finally:
                     details["quit_call_seconds"] = time.monotonic() - quit_started
                 quit_requested = True
@@ -494,7 +536,8 @@ class ExcelSession:
                 )
                 logger.warning(f"Error quitting Excel: {error}")
             finally:
-                shutdown_workbook = None
+                if shutdown_workbook is not None:
+                    shutdown_workbook = None
                 self.excel = None
                 quit_dispatch = None
                 gc.collect()
@@ -514,6 +557,7 @@ class ExcelSession:
         # ownership but still ask pywin32 to release unused COM libraries.
         # Waiting first can leave Excel alive until the grace deadline even
         # though Workbook.Close and Application.Quit both succeeded.
+        gc.collect()
         gc.collect()
         if self._com_initialized:
             self._uninitialize_com()

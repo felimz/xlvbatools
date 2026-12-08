@@ -517,3 +517,172 @@ def test_cli_regressions_agents_init_modify_snapshot_and_dump(tmp_path, capsys, 
     assert not commands._NUMERIC_LITERAL_RE.fullmatch("2026_01")
     assert commands._NUMERIC_LITERAL_RE.fullmatch("42")
     assert commands._NUMERIC_LITERAL_RE.fullmatch("-3.14")
+
+
+def test_workflow_and_macro_open_read_only_when_save_is_false(monkeypatch):
+    from xlvbatools.core import workflow
+    from xlvbatools.macro import runner
+
+    seen_workflow: list[dict] = []
+    seen_macro: list[dict] = []
+
+    class FakeSession:
+        def __init__(self, workbook_path, **kwargs):
+            self.kwargs = kwargs
+            self.excel_pid = 101
+            self.phase = "ready"
+            self.dialog_events = []
+            self.cleanup_result = {
+                "pid": 101, "quit_requested": True, "exited_gracefully": True,
+                "force_terminated": False, "still_running": False,
+            }
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def run_macro(self, macro_name, timeout=120):
+            return {
+                "success": True, "phase": "macro_execution", "macro": macro_name,
+                "run_id": "r1", "elapsed_seconds": 0.01, "dialog_events": [],
+                "cleanup": self.cleanup_result,
+            }
+
+        def save(self):
+            pass
+
+    class WorkflowSession(FakeSession):
+        def __init__(self, workbook_path, **kwargs):
+            super().__init__(workbook_path, **kwargs)
+            seen_workflow.append(kwargs)
+
+    class MacroSession(FakeSession):
+        def __init__(self, workbook_path, **kwargs):
+            super().__init__(workbook_path, **kwargs)
+            seen_macro.append(kwargs)
+
+    monkeypatch.setattr(workflow, "ExcelSession", WorkflowSession)
+    monkeypatch.setattr(runner, "ExcelSession", MacroSession)
+
+    reporter = SimpleNamespace(
+        excel_started=lambda pid: None,
+        workflow_step=lambda *args, **kwargs: None,
+        phase=lambda phase: None,
+    )
+    for save_flag in (False, True):
+        workflow.execute_workflow(
+            {
+                "workflow_schema_version": "1.0",
+                "workbook_path": "book.xlsm",
+                "steps": [{"id": "s1", "kind": "macro", "macro": "Main"}],
+                "visible": False,
+                "save_on_success": save_flag,
+            },
+            reporter,
+        )
+        runner._run_macro_once("book.xlsm", "Main", None, 30, False, save_flag, True, "r1")
+
+    assert [item["read_only"] for item in seen_workflow] == [True, False]
+    assert [item["read_only"] for item in seen_macro] == [True, False]
+
+
+def test_session_teardown_retries_transient_com_busy_and_passes_notify_false(tmp_path, monkeypatch):
+    import sys
+    if sys.platform != "win32":
+        pytest.skip("Windows only")
+
+    import win32com.client
+    import win32process
+    from xlvbatools.core import session as session_module
+
+    class ComBusyError(Exception):
+        def __init__(self, hresult: int):
+            super().__init__(hresult, "Call was rejected by callee.", None, None)
+            self.hresult = hresult
+
+    open_kwargs: list[dict] = []
+    close_attempts = 0
+    quit_attempts = 0
+
+    class FakeWorkbook:
+        def Close(self, save):
+            nonlocal close_attempts
+            close_attempts += 1
+            if close_attempts == 1:
+                raise ComBusyError(-2147418111)
+
+    class FakeDispatch:
+        def GetIDsOfNames(self, name):
+            return 302
+
+        def Invoke(self, dispid, lcid, flags, result):
+            nonlocal quit_attempts
+            quit_attempts += 1
+            if quit_attempts == 1:
+                raise ComBusyError(-2147417846)
+
+    def fake_open(*args, **kwargs):
+        open_kwargs.append(kwargs)
+        return FakeWorkbook()
+
+    fake_excel = SimpleNamespace(
+        _oleobj_=FakeDispatch(),
+        Hwnd=99,
+        Visible=False,
+        DisplayAlerts=False,
+        EnableEvents=False,
+        AskToUpdateLinks=False,
+        AutomationSecurity=3,
+        Workbooks=SimpleNamespace(
+            Open=fake_open,
+            Add=lambda: SimpleNamespace(Saved=False),
+        ),
+    )
+
+    wb = tmp_path / "book.xlsm"
+    wb.touch()
+    monkeypatch.setattr(win32com.client, "DispatchEx", lambda _name: fake_excel)
+    monkeypatch.setattr(win32process, "GetWindowThreadProcessId", lambda _hwnd: (1, 4321))
+    monkeypatch.setattr(session_module, "is_process_running", lambda _pid: False)
+    monkeypatch.setattr(session_module.ExcelSession, "_pump_shutdown_messages", staticmethod(lambda: None))
+    monkeypatch.setattr(session_module.time, "sleep", lambda _seconds: None)
+
+    with session_module.ExcelSession(
+        str(wb), enable_watchdog=False, save_on_exit=False, init_delay=0.0, exit_grace_period=2.0,
+    ) as session:
+        pass
+
+    assert open_kwargs[0]["Notify"] is False
+    assert close_attempts == 2
+    assert quit_attempts == 2
+    assert session.cleanup_result["quit_requested"] is True
+    assert session.cleanup_result["exited_gracefully"] is True
+    assert "workbook_close_error" not in session.cleanup_result
+
+
+def test_watchdog_captures_excel_sdm_and_nui_modals_when_pid_scoped(monkeypatch):
+    from xlvbatools.core import watchdog as wd
+
+    handled: list[int] = []
+
+    class FakeUser32:
+        def EnumWindows(self, callback, _extra):
+            callback(101, 0)
+            callback(102, 0)
+            callback(103, 0)
+            return 1
+
+    classes = {101: "bosa_sdm_XL9", 102: "NUIDialog", 103: "XLMAIN"}
+    monkeypatch.setattr(wd, "user32", FakeUser32())
+    monkeypatch.setattr(wd, "_is_window_visible", lambda _hwnd: True)
+    monkeypatch.setattr(wd, "_get_window_pid", lambda _hwnd: (1, 42))
+    monkeypatch.setattr(wd, "_get_window_class", lambda hwnd: classes[hwnd])
+    monkeypatch.setattr(wd, "_get_window_text", lambda _hwnd: "File in Use")
+
+    watcher = wd.DialogWatchdog(target_pid=42, auto_dismiss=False)
+    monkeypatch.setattr(watcher, "_handle_dialog", handled.append)
+    watcher._scan_for_dialogs()
+
+    assert handled == [101, 102]

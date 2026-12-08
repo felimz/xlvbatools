@@ -11,7 +11,7 @@ caller.
 ## Install
 
 ```powershell
-python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.5.5/xlvbatools-1.5.5-py3-none-any.whl
+python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.5.6/xlvbatools-1.5.6-py3-none-any.whl
 ```
 
 Python 3.11 through 3.15 are supported. On Windows, use
@@ -19,7 +19,12 @@ Python 3.11 through 3.15 are supported. On Windows, use
 operations require desktop Excel on Windows. Source linting and source-code
 utilities do not require Excel.
 
-Version 1.5.5 fixes a false unused-procedure warning (`DC003`) when a
+Version 1.5.6 fixes parallel Excel shutdown forced terminations by opening
+non-saving macro/workflow sessions read-only with `Notify=False`, retrying
+transient `RPC_E_CALL_REJECTED` responses during teardown, restoring immediate
+post-open settling, and catching Excel SDM/`NUIDialog` modals in the PID-scoped
+watchdog.
+Version 1.5.5 fixed a false unused-procedure warning (`DC003`) when a
 declaration and a call share a VBA line, as in `Dim x As Long: x = GetCount()`.
 Version 1.5.4 fixes VBA extract/inject, watchdog dialog capture, hidden-sheet
 inspection, static analysis, snapshot archive safety, and CLI/config edge cases,

@@ -402,3 +402,22 @@ The `v1.5.4` release completed with:
 - all 6 lifecycle stress tests passing in 128.3 seconds under `--profile release
   --workers 3` (down from the 960-second serial baseline); and
 - zero residual Excel or xlvbatools worker processes after live validation.
+
+## v1.5.6 validation record
+
+The `v1.5.6` patch release fixes parallel Excel forced terminations reproduced
+under concurrent shared-workbook workflows (`RPC_E_CALL_REJECTED` during
+teardown and write-lock contention on `save=False` sessions):
+
+- clean Ruff, full-package `mypy src/xlvbatools` (59 source files, zero
+  issues), documentation/template parity, and 505 passing offline tests
+  (71.68% coverage);
+- 4-worker shared-workbook parallel screenshot workflow stress: dropped from
+  6/20 forced terminations (`20.03s` max exit wait) on `v1.5.5` to **0/40
+  forced terminations** (`5.34s` max exit wait, `2.82s` median) across 40
+  consecutive parallel runs;
+- 4-worker mixed concurrent stress (`save=True` workflows, shared `Project.run`,
+  modal `MsgBox`, VAL-02 corrupt-file open rejections, and `ScreenUpdating=False`
+  screenshots): **20/20 passed**, 0 forced terminations (`6.28s` max exit wait);
+- all 32 live Excel acceptance tests passing in parallel (`--workers 3`) with
+  zero forced terminations and zero native COM finalizer diagnostics.

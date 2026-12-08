@@ -233,7 +233,7 @@ def execute_workflow(arguments: Mapping[str, Any], reporter: Any) -> dict[str, A
         visible=visible,
         save_on_exit=False,
         kill_on_enter=False,
-        read_only=False,
+        read_only=not save_requested,
         allow_workbook_events=True,
         allow_macro_execution=True,
         on_excel_started=reporter.excel_started,
