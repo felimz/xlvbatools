@@ -26,7 +26,7 @@ interpreter. Run the remaining commands from the project directory.
 py -3.15 -m venv .venv
 & .\.venv\Scripts\python.exe -m pip install --upgrade pip
 
-$version = "1.5.7"
+$version = "1.5.8"
 $wheel = "https://github.com/felimz/xlvbatools/releases/download/v$version/xlvbatools-$version-py3-none-any.whl"
 & .\.venv\Scripts\python.exe -m pip install $wheel
 

@@ -63,6 +63,9 @@ _WCT_OBJECT_STATUS = {
 }
 
 
+_DEFAULT_REJECTED_OPEN_MIN_AGE_SECONDS = 6.8
+
+
 def shutdown_diagnostics_enabled() -> bool:
     """Return whether opt-in verbose shutdown diagnostics are enabled."""
     value = os.environ.get("XLVBA_SHUTDOWN_DIAGNOSTICS", "").strip().lower()
@@ -73,6 +76,24 @@ def shutdown_serialization_enabled() -> bool:
     """Return whether cross-process Excel Quit teardown coordination is enabled."""
     value = os.environ.get("XLVBA_SHUTDOWN_SERIALIZE", "1").strip().lower()
     return value not in _FALSY_ENV
+
+
+def rejected_open_min_age_seconds() -> float:
+    """Return the minimum post-startup Excel age before Quit after a rejected open.
+
+    Measured from when ``DispatchEx("Excel.Application")`` returns (so slow
+    process spawns under heavy CPU load do not consume the settle budget).
+    Desktop Excel queues deferred Office background initialization bursts after
+    startup that can stall ``MsoUninit`` if ``Application.Quit`` arrives before
+    they finish. Returning ``0.0`` disables the settle floor.
+    """
+    raw = os.environ.get("XLVBA_REJECTED_OPEN_MIN_AGE", "").strip()
+    if not raw:
+        return _DEFAULT_REJECTED_OPEN_MIN_AGE_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return _DEFAULT_REJECTED_OPEN_MIN_AGE_SECONDS
 
 
 def utc_now_iso() -> str:
@@ -677,9 +698,9 @@ def collect_pid_thread_diagnostics(
             stack = _walk_thread_stack_modules(pid, main_tid)
             if stack:
                 report["main_thread_stack"] = stack
-        # Also capture up to 2 highest-CPU blocked non-main threads right before
-        # forced termination so cross-thread waits (e.g. OfficeWebServiceApi)
-        # expose both sides of the wait.
+        # Also capture up to 3 highest-CPU blocked non-main threads right before
+        # forced termination so cross-thread waits (e.g. OfficeWebServiceApi or
+        # deferred Office initialization workers) expose both sides of the wait.
         extra_stacks: dict[str, list[str]] = {}
         for thread_entry in thread_entries:
             tid = int(thread_entry["tid"])
@@ -695,7 +716,7 @@ def collect_pid_thread_diagnostics(
             stack = _walk_thread_stack_modules(pid, tid, max_frames=20)
             if stack:
                 extra_stacks[str(tid)] = stack
-            if len(extra_stacks) >= 2:
+            if len(extra_stacks) >= 3:
                 break
         if extra_stacks:
             report["blocked_thread_stacks"] = extra_stacks
@@ -738,3 +759,63 @@ def collect_process_snapshot(
         include_main_stack=include_main_stack,
     )
     return snapshot
+
+
+def compute_snapshot_delta(
+    mid_wait: Optional[dict[str, Any]],
+    pre_terminate: Optional[dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    """Summarize CPU, thread-count, and window changes between two snapshots."""
+    if not isinstance(mid_wait, dict) or not isinstance(pre_terminate, dict):
+        return None
+    if (
+        mid_wait.get("identity_matches_launch") is False
+        or pre_terminate.get("identity_matches_launch") is False
+    ):
+        return None
+
+    delta: dict[str, Any] = {}
+    mid_elapsed = mid_wait.get("elapsed_seconds")
+    pre_elapsed = pre_terminate.get("elapsed_seconds")
+    if isinstance(mid_elapsed, (int, float)) and isinstance(pre_elapsed, (int, float)):
+        delta["elapsed_delta_seconds"] = round(float(pre_elapsed) - float(mid_elapsed), 3)
+
+    mid_times = mid_wait.get("process_times")
+    pre_times = pre_terminate.get("process_times")
+    if isinstance(mid_times, dict) and isinstance(pre_times, dict):
+        if "kernel_ms" in mid_times and "kernel_ms" in pre_times:
+            delta["kernel_ms_delta"] = round(
+                float(pre_times["kernel_ms"]) - float(mid_times["kernel_ms"]), 3,
+            )
+        if "user_ms" in mid_times and "user_ms" in pre_times:
+            delta["user_ms_delta"] = round(
+                float(pre_times["user_ms"]) - float(mid_times["user_ms"]), 3,
+            )
+        if "kernel_ms_delta" in delta and "user_ms_delta" in delta:
+            delta["total_cpu_ms_delta"] = round(
+                delta["kernel_ms_delta"] + delta["user_ms_delta"], 3,
+            )
+
+    mid_threads = mid_wait.get("thread_state")
+    pre_threads = pre_terminate.get("thread_state")
+    if isinstance(mid_threads, dict) and isinstance(pre_threads, dict):
+        if "thread_count" in mid_threads and "thread_count" in pre_threads:
+            delta["thread_count_delta"] = int(pre_threads["thread_count"]) - int(
+                mid_threads["thread_count"]
+            )
+
+    mid_windows = mid_wait.get("windows")
+    pre_windows = pre_terminate.get("windows")
+    if isinstance(mid_windows, list) and isinstance(pre_windows, list):
+        mid_sig = [
+            (w.get("hwnd"), w.get("class_name"), w.get("visible"), w.get("title"))
+            for w in mid_windows
+        ]
+        pre_sig = [
+            (w.get("hwnd"), w.get("class_name"), w.get("visible"), w.get("title"))
+            for w in pre_windows
+        ]
+        delta["windows_unchanged"] = mid_sig == pre_sig
+        delta["window_count_delta"] = len(pre_windows) - len(mid_windows)
+
+    return delta or None

@@ -45,6 +45,14 @@ through `Project`; implementation subpackages are not an alternate public API.
 - Teardown retries transient COM-busy responses (`RPC_E_CALL_REJECTED` and
   `RPC_E_SERVERCALL_RETRYLATER`) within a bounded window while pumping STA
   messages and releasing dispatch frames before deciding whether `Quit` failed.
+- Short-lived Excel sessions (most notably rejected workbook opens with no open
+  workbook, or ultra-short sessions finishing under `5.5s` post-startup) settle
+  past Office's deferred post-startup background initialization bursts before
+  acquiring `ShutdownGate` and calling `Application.Quit`. The floor is
+  measured from `DispatchEx` completion (`6.8s` default for rejected opens,
+  overridable via `XLVBA_REJECTED_OPEN_MIN_AGE`, plus a bounded `3.0s`
+  CPU-quiet tail check), adding `0.0s` overhead to normal workflows while
+  preventing `MsoUninit` forced-termination stalls.
 - Concurrent workers in the same Windows logon session coordinate the short
   post-close `Application.Quit` -> process-exit window through a bounded,
   STA-pumping per-user Win32 named mutex (`Local\xlvbatools-excel-shutdown-v1`,

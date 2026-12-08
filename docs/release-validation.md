@@ -456,3 +456,42 @@ cleanup against transient file locks, and adds failure-triggered (and opt-in
   isolated Office-internal `WaitForMultipleObjectsEx` stall (`20.004s`, zero
   leaked Python COM interfaces, `XLMAIN` already destroyed) while
   `ShutdownGate` prevented any cascade to sibling workers.
+
+## v1.5.8 validation record
+
+The `v1.5.8` patch release eliminates intermittent `MsoUninit` forced
+terminations on rejected-open and ultra-short Excel sessions by settling past
+Office's deferred post-startup background initialization bursts (measured from
+`DispatchEx` completion, before `ShutdownGate` and `Application.Quit`, with
+`0.0s` overhead on normal workflows), omits invalid `#N/A` (`-2146826246`)
+`Application.Calculation` probes when `Workbooks.Count == 0`, and adds full
+phase timings, `ShutdownGate` hold-time tracking, and mid-wait vs.
+pre-terminate process snapshot deltas:
+
+- clean Ruff (`ruff check src tests scripts`), full-package
+  `mypy src/xlvbatools` (60 source files, zero issues), documentation/template
+  parity, and 524 passing offline tests (71.56% coverage);
+- PEP 517 build-isolated distribution contract test passing in a clean consumer
+  environment;
+- all 40 live Excel acceptance tests passing in parallel (`--workers 3`,
+  394.4 seconds) and all 8 lifecycle stress tests passing in parallel
+  (`--profile release --workers 3`, 302.0 seconds) with zero forced
+  terminations and zero native COM finalizer diagnostics, including the new
+  rejected-open regression matrix in `tests/test_rejected_open_shutdown.py`;
+- 200/200 graceful exits (zero forced terminations, zero surviving owned PIDs,
+  zero unexpected dialogs) in dedicated upstream rejected-open stress
+  qualification: 50 consecutive isolated default (`2.409s` median, `2.474s`
+  max exit wait), 50 consecutive isolated verbose (`2.405s` median, `3.012s`
+  max), 20 three-worker parallel rounds (60 ops, `2.376s` median, `3.234s`
+  max), and 10 four-worker mixed valid + rejected rounds (40 ops, `2.535s` /
+  `2.323s` median, `3.422s` max);
+- downstream consumer qualification against the packaged candidate wheel in an
+  isolated environment passing 202/202 audited Excel operations with zero
+  forced terminations and zero surviving owned PIDs across the full release
+  suite (45 ops, `2.569s` median exit wait), 38/38 engineering qualification
+  (34 ops, `2.643s` median), 20 consecutive 3-worker focused rounds (60 ops,
+  `0.000s` median settle wait, `2.540s` median exit wait, `4.368s` median
+  shutdown), live compile + 40/40 VBA source equivalence + screenshot capture
+  (3 ops), and 60 damaged-workbook reproducer runs (30 default `2.377s` median
+  + 30 verbose `2.375s` median vs. 18/30 = 60.0% forced terminations on
+  published `1.5.7`).

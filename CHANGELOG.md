@@ -6,6 +6,39 @@ All notable changes are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.5.8] - 2026-12-08
+
+### Fixed
+
+- Settle short-lived Excel sessions before acquiring `ShutdownGate` and calling
+  `Application.Quit` so teardown does not collide with Office's deferred
+  post-startup background initialization bursts (`mso20win32client.dll` /
+  `mso30win32client.dll` stalls inside `MsoUninit`). The settle window is
+  measured from `DispatchEx` completion (`_excel_ready_monotonic`) so slow
+  process spawns under CPU contention do not consume the settle budget:
+  rejected/no-workbook opens settle to a `6.8s` post-startup floor (tunable via
+  `XLVBA_REJECTED_OPEN_MIN_AGE`, `0` disables) plus a bounded `3.0s`
+  CPU-burst-tail quiet check (`delta_cpu <= 30ms` over `250ms`), while normal
+  sessions that already exceed `5.5s` post-startup incur `0.0s` overhead.
+- Skip reading `Application.Calculation` in `_capture_pre_teardown_state()`
+  when `Workbooks.Count == 0` (and filter `CVErr(2042)` / `#N/A`,
+  `-2146826246`), removing the spurious `calculation` error value on rejected
+  opens.
+
+### Added
+
+- Record `excel_startup_seconds`, `workbook_open_seconds`,
+  `init_delay_seconds`, `startup_settle_seconds`, `excel_age_at_quit_seconds`,
+  `shutdown_gate_hold_seconds`, `open_failed`, `startup_settle`, and
+  `process_snapshot_delta` (mid-wait vs. pre-terminate CPU, thread, and window
+  deltas) in shutdown diagnostics, and expand pre-termination blocked non-main
+  thread stack capture from 2 to 3 threads.
+- Add unit, live native Excel regression matrix (damaged plain-text, empty,
+  truncated, invalid-ZIP, missing, repeated, valid/invalid transitions,
+  3-worker concurrent with unrelated live Excel isolation, and 4-worker mixed
+  valid + rejected load), and stress tests in
+  `tests/test_rejected_open_shutdown.py`.
+
 ## [1.5.7] - 2026-12-08
 
 ### Fixed

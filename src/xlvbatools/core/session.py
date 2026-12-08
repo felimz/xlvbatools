@@ -46,7 +46,9 @@ from xlvbatools._compat import IS_WINDOWS, require_windows
 from xlvbatools._version import __version__
 from xlvbatools.core._shutdown_diagnostics import (
     collect_process_snapshot,
+    compute_snapshot_delta,
     get_process_times,
+    rejected_open_min_age_seconds,
     shutdown_diagnostics_enabled,
     shutdown_serialization_enabled,
     utc_now_iso,
@@ -73,6 +75,8 @@ _COM_BUSY_HRESULTS = frozenset({
     -2147418111,  # RPC_E_CALL_REJECTED (0x80010001)
     -2147417846,  # RPC_E_SERVERCALL_RETRYLATER (0x8001010A)
 })
+_EXCEL_CV_ERR_NA = -2146826246  # 0x800A07FA (CVErr(2042) / #N/A when 0 workbooks open)
+_SHORT_SESSION_MIN_POST_STARTUP_SECONDS = 5.5
 
 
 def _extract_hresult(error: BaseException) -> Optional[int]:
@@ -244,6 +248,12 @@ class ExcelSession:
         self.phase = "session_start"
         self._com_initialized = False
         self._com_thread_id: Optional[int] = None
+        self._excel_started_monotonic: Optional[float] = None
+        self._excel_ready_monotonic: Optional[float] = None
+        self._excel_startup_seconds: Optional[float] = None
+        self._workbook_open_seconds: Optional[float] = None
+        self._init_delay_seconds: Optional[float] = None
+        self._open_failed: bool = False
 
     @staticmethod
     def _thread_has_com_apartment() -> bool:
@@ -390,6 +400,168 @@ class ExcelSession:
             if handle is not None:
                 close_process_handle(handle)
 
+    def _startup_settle_min_age(self, *, had_open_workbook: bool) -> float:
+        """Return the minimum post-startup Excel age before Quit, or 0.0 to skip.
+
+        Measured from ``_excel_ready_monotonic`` (when ``DispatchEx`` returns
+        and Excel's startup completes), so slow Excel launches under CPU load
+        do not consume the settle window:
+
+        - When ``Workbooks.Open`` fails (no opened workbook), Excel has only
+          been live for ~1.7s post-startup; settle to
+          ``rejected_open_min_age_seconds()`` (default 6.8s post-startup, ~8.5s
+          total) plus a bounded CPU-burst-tail quiet check.
+        - When a workbook opened normally, normal workflows already exceed the
+          short-session floor (5.5s post-startup) and incur 0.0s overhead; only
+          ultra-short sessions (< 5.5s post-startup) settle past the burst.
+        """
+        origin = self._excel_ready_monotonic or self._excel_started_monotonic
+        if not (
+            IS_WINDOWS
+            and self.excel is not None
+            and self.excel_pid is not None
+            and origin is not None
+            and self.init_delay > 0
+            and self.exit_grace_period > 0
+            and is_process_running is _REAL_IS_PROCESS_RUNNING
+            and time is _REAL_TIME
+        ):
+            return 0.0
+        configured_min_age = rejected_open_min_age_seconds()
+        if configured_min_age <= 0:
+            return 0.0
+        if not had_open_workbook:
+            return min(configured_min_age, self.exit_grace_period)
+        short_floor = min(
+            _SHORT_SESSION_MIN_POST_STARTUP_SECONDS,
+            configured_min_age,
+            self.exit_grace_period,
+        )
+        post_startup_age = max(0.0, time.monotonic() - origin)
+        if post_startup_age < short_floor:
+            return short_floor
+        return 0.0
+
+    def _settle_startup_before_quit(
+        self,
+        *,
+        min_age: float,
+        max_burst_tail: float = 3.0,
+        quiet_cpu_ms: float = 30.0,
+        sample_interval: float = 0.25,
+    ) -> dict[str, Any]:
+        """Wait for deferred Office startup bursts to finish before Quit.
+
+        Runs *before* acquiring ``ShutdownGate`` so concurrent workers settle
+        in parallel without holding the cross-process shutdown mutex. Pumps STA
+        messages and exits early if the owned Excel process exits on its own.
+        """
+        settle_started = time.monotonic()
+        origin = (
+            self._excel_ready_monotonic
+            if self._excel_ready_monotonic is not None
+            else (
+                self._excel_started_monotonic
+                if self._excel_started_monotonic is not None
+                else settle_started
+            )
+        )
+        age_before = max(0.0, settle_started - origin)
+        target_deadline = origin + max(0.0, min_age)
+        use_handle_wait = (
+            IS_WINDOWS
+            and self.excel_pid is not None
+            and is_process_running is _REAL_IS_PROCESS_RUNNING
+            and time is _REAL_TIME
+        )
+        handle = (
+            open_process_sync_handle(self.excel_pid)
+            if use_handle_wait and self.excel_pid is not None
+            else None
+        )
+        pump_active = True
+        exited_during_settle = False
+        burst_tail_polls = 0
+        last_delta_cpu_ms: Optional[float] = None
+        settled_quiet = False
+
+        def _wait_slice(until: float) -> bool:
+            """Sleep/pump until ``until``; return False if Excel exited."""
+            nonlocal pump_active, exited_during_settle
+            while True:
+                if self.excel_pid is not None and not is_process_running(self.excel_pid):
+                    exited_during_settle = True
+                    return False
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    return True
+                if pump_active:
+                    try:
+                        self._pump_shutdown_messages()
+                    except Exception:
+                        pump_active = False
+                slice_seconds = min(0.1, max(0.0, until - time.monotonic()))
+                if slice_seconds <= 0:
+                    return True
+                if handle is not None:
+                    wait_res = wait_handle_or_message(
+                        handle, max(1, int(slice_seconds * 1000)),
+                    )
+                    if wait_res == 0:
+                        exited_during_settle = True
+                        return False
+                else:
+                    time.sleep(slice_seconds)
+
+        try:
+            # Phase A: reach the minimum Excel process age floor.
+            if time.monotonic() < target_deadline:
+                _wait_slice(target_deadline)
+
+            # Phase B: confirm any active Office background CPU burst has
+            # subsided over a bounded quiet-tail window.
+            if (
+                not exited_during_settle
+                and self.excel_pid is not None
+                and max_burst_tail > 0
+            ):
+                prev_times = get_process_times(self.excel_pid)
+                if prev_times is not None:
+                    prev_cpu = float(prev_times["kernel_ms"]) + float(prev_times["user_ms"])
+                    tail_deadline = time.monotonic() + max_burst_tail
+                    while time.monotonic() < tail_deadline:
+                        sample_end = min(tail_deadline, time.monotonic() + sample_interval)
+                        if not _wait_slice(sample_end):
+                            break
+                        cur_times = get_process_times(self.excel_pid)
+                        if cur_times is None:
+                            if not is_process_running(self.excel_pid):
+                                exited_during_settle = True
+                            break
+                        cur_cpu = float(cur_times["kernel_ms"]) + float(cur_times["user_ms"])
+                        delta_cpu = max(0.0, cur_cpu - prev_cpu)
+                        prev_cpu = cur_cpu
+                        burst_tail_polls += 1
+                        last_delta_cpu_ms = round(delta_cpu, 3)
+                        if delta_cpu <= quiet_cpu_ms:
+                            settled_quiet = True
+                            break
+        finally:
+            if handle is not None:
+                close_process_handle(handle)
+
+        finished = time.monotonic()
+        return {
+            "min_age_seconds": round(max(0.0, min_age), 3),
+            "settle_seconds": round(max(0.0, finished - settle_started), 6),
+            "excel_age_before_seconds": round(age_before, 3),
+            "excel_age_after_seconds": round(max(0.0, finished - origin), 3),
+            "burst_tail_polls": burst_tail_polls,
+            "last_delta_cpu_ms": last_delta_cpu_ms,
+            "settled_quiet": settled_quiet,
+            "exited_during_settle": exited_during_settle,
+        }
+
     def __enter__(self):
         import win32com.client
 
@@ -410,6 +582,7 @@ class ExcelSession:
         # Use DispatchEx to ensure a new, isolated Excel instance is spawned.
         # Startup deliberately leaves the user's registry and add-in
         # configuration untouched.
+        self._excel_started_monotonic = time.monotonic()
         try:
             self.excel = win32com.client.DispatchEx("Excel.Application")
         except Exception:
@@ -457,6 +630,12 @@ class ExcelSession:
             self.excel.EnableEvents = self.allow_workbook_events
             self.excel.AskToUpdateLinks = False
             self.excel.AutomationSecurity = 1 if self.allow_macro_execution else 3
+            self._excel_ready_monotonic = time.monotonic()
+            if self._excel_started_monotonic is not None:
+                self._excel_startup_seconds = max(
+                    0.0, self._excel_ready_monotonic - self._excel_started_monotonic,
+                )
+            open_started = time.monotonic()
             try:
                 self.wb = self.excel.Workbooks.Open(
                     self.workbook_path,
@@ -466,13 +645,21 @@ class ExcelSession:
                     AddToMru=False,
                     IgnoreReadOnlyRecommended=True,
                 )
+            except Exception:
+                self._open_failed = True
+                raise
             finally:
+                self._workbook_open_seconds = max(0.0, time.monotonic() - open_started)
                 # Office queues background startup callbacks during Workbooks.Open
                 # (VAL-02) that need Excel's main STA thread to be idle to finish.
                 # Always honor init_delay immediately after Open returns or raises
                 # before heavy VBA/COM work or Quit begins.
                 if self.init_delay > 0:
+                    init_started = time.monotonic()
                     time.sleep(self.init_delay)
+                    self._init_delay_seconds = max(0.0, time.monotonic() - init_started)
+                else:
+                    self._init_delay_seconds = 0.0
         except Exception:
             self.__exit__(*sys.exc_info())
             raise
@@ -492,6 +679,18 @@ class ExcelSession:
         wb = self.wb
         try:
             if excel is not None:
+                workbooks = None
+                workbooks_count: Optional[int] = None
+                try:
+                    workbooks = excel.Workbooks
+                    count = getattr(workbooks, "Count", None)
+                    if count is not None:
+                        workbooks_count = int(count)
+                        state["workbooks_count"] = workbooks_count
+                except Exception:
+                    pass
+                finally:
+                    workbooks = None
                 for key, attr, coerce in (
                     ("calculation", "Calculation", int),
                     ("calculation_state", "CalculationState", int),
@@ -501,22 +700,19 @@ class ExcelSession:
                     ("interactive", "Interactive", bool),
                     ("ready", "Ready", bool),
                 ):
+                    if key == "calculation" and workbooks_count == 0:
+                        # Excel returns CVErr(2042) / #N/A (-2146826246) for
+                        # Application.Calculation when no workbook is open.
+                        continue
                     try:
                         value = getattr(excel, attr)
                         if value is not None:
-                            state[key] = coerce(value)
+                            coerced = coerce(value)
+                            if key == "calculation" and coerced == _EXCEL_CV_ERR_NA:
+                                continue
+                            state[key] = coerced
                     except Exception:
                         pass
-                workbooks = None
-                try:
-                    workbooks = excel.Workbooks
-                    count = getattr(workbooks, "Count", None)
-                    if count is not None:
-                        state["workbooks_count"] = int(count)
-                except Exception:
-                    pass
-                finally:
-                    workbooks = None
             if wb is not None:
                 for key, attr in (("wb_saved", "Saved"), ("wb_read_only", "ReadOnly")):
                     try:
@@ -605,8 +801,19 @@ class ExcelSession:
         details = self.cleanup_result.setdefault("details", {})
         details["xlvbatools_version"] = __version__
         phase_timings: dict[str, Any] = {}
+        if self._excel_startup_seconds is not None:
+            phase_timings["excel_startup_seconds"] = round(self._excel_startup_seconds, 6)
+            details["excel_startup_seconds"] = phase_timings["excel_startup_seconds"]
+        if self._workbook_open_seconds is not None:
+            phase_timings["workbook_open_seconds"] = round(self._workbook_open_seconds, 6)
+            details["workbook_open_seconds"] = phase_timings["workbook_open_seconds"]
+        if self._init_delay_seconds is not None:
+            phase_timings["init_delay_seconds"] = round(self._init_delay_seconds, 6)
+            details["init_delay_seconds"] = phase_timings["init_delay_seconds"]
         retry_log: list[dict[str, Any]] = []
         diagnostic_snapshots: dict[str, Any] = {}
+        had_open_workbook = self.wb is not None
+        settle_info: Optional[dict[str, Any]] = None
 
         if exc_val is not None:
             _release_dispatch_frames(exc_val)
@@ -714,6 +921,18 @@ class ExcelSession:
             self.wb = None
             gc.collect()
 
+        settle_min_age = self._startup_settle_min_age(
+            had_open_workbook=had_open_workbook,
+        )
+        if settle_min_age > 0:
+            settle_info = self._settle_startup_before_quit(
+                min_age=settle_min_age,
+            )
+            phase_timings["startup_settle_seconds"] = settle_info["settle_seconds"]
+            details["startup_settle_seconds"] = settle_info["settle_seconds"]
+        else:
+            phase_timings["startup_settle_seconds"] = 0.0
+
         # Coordinate the Application.Quit -> process-exit window across
         # concurrent xlvbatools workers on the same Windows logon session so
         # exiting Excel processes do not contend on shared per-user Office
@@ -771,6 +990,12 @@ class ExcelSession:
                     gc.collect()
                     gc.collect()
                     quit_started = time.monotonic()
+                    if self._excel_started_monotonic is not None:
+                        age_at_quit = round(
+                            max(0.0, quit_started - self._excel_started_monotonic), 6,
+                        )
+                        phase_timings["excel_age_at_quit_seconds"] = age_at_quit
+                        details["excel_age_at_quit_seconds"] = age_at_quit
                     try:
                         self._call_teardown_step(
                             lambda: quit_dispatch.Invoke(quit_dispid, 0, 1, 0),
@@ -864,6 +1089,9 @@ class ExcelSession:
                             include_wct=True,
                             include_main_stack=True,
                         )
+                        diagnostic_snapshots["pre_terminate"]["elapsed_seconds"] = round(
+                            exit_wait_seconds, 3,
+                        )
                     if self.terminate_owned_process:
                         logger.warning(f"Excel PID {self.excel_pid} did not exit; terminating the owned process")
                         self.cleanup_result["force_terminated"] = kill_process_by_pid(self.excel_pid)
@@ -875,6 +1103,11 @@ class ExcelSession:
         finally:
             if gate is not None:
                 gate.release()
+                if gate.hold_seconds is not None:
+                    hold_rounded = round(gate.hold_seconds, 6)
+                    phase_timings["shutdown_gate_hold_seconds"] = hold_rounded
+                    if gate_status is not None:
+                        gate_status["hold_seconds"] = hold_rounded
 
         # Application.Quit can return before Excel/VBE posts its final modal
         # shutdown prompt. Keep the PID-scoped watchdog alive throughout the
@@ -929,13 +1162,18 @@ class ExcelSession:
                 )
                 if value is not None
             }
-            details["shutdown_diagnostics"] = {
+            snapshot_delta = compute_snapshot_delta(
+                diagnostic_snapshots.get("mid_wait"),
+                diagnostic_snapshots.get("pre_terminate"),
+            )
+            shutdown_diag: dict[str, Any] = {
                 "xlvbatools_version": __version__,
                 "excel_pid": self.excel_pid,
                 "excel_main_tid": self.excel_main_tid,
                 "excel_creation_utc": self.excel_creation_utc,
                 "teardown_enter_utc": teardown_enter_utc,
                 "excel_exit_utc": excel_exit_utc,
+                "open_failed": self._open_failed,
                 "timings": phase_timings,
                 "pre_teardown_excel_state": pre_teardown_state,
                 "com_refs_before_uninit": com_refs_before_uninit,
@@ -945,6 +1183,11 @@ class ExcelSession:
                 "shutdown_gate": gate_status,
                 "process_snapshots": diagnostic_snapshots,
             }
+            if settle_info is not None:
+                shutdown_diag["startup_settle"] = settle_info
+            if snapshot_delta is not None:
+                shutdown_diag["process_snapshot_delta"] = snapshot_delta
+            details["shutdown_diagnostics"] = shutdown_diag
         return False  # Don't suppress exceptions
 
     def save(self) -> None:

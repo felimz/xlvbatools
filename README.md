@@ -11,7 +11,7 @@ caller.
 ## Install
 
 ```powershell
-python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.5.7/xlvbatools-1.5.7-py3-none-any.whl
+python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.5.8/xlvbatools-1.5.8-py3-none-any.whl
 ```
 
 Python 3.11 through 3.15 are supported. On Windows, use
@@ -19,6 +19,12 @@ Python 3.11 through 3.15 are supported. On Windows, use
 operations require desktop Excel on Windows. Source linting and source-code
 utilities do not require Excel.
 
+Version 1.5.8 settles rejected-open and ultra-short Excel sessions past
+Office's deferred post-startup background initialization bursts before calling
+`Application.Quit` (measured from `DispatchEx` completion with zero overhead on
+normal workflows), fixes spurious `Calculation` `#N/A` (`-2146826246`) readings
+when zero workbooks are open, and adds phase timing, `ShutdownGate` hold-time,
+and mid-wait vs. pre-terminate process snapshot delta diagnostics.
 Version 1.5.7 coordinates concurrent `Application.Quit` teardown across parallel
 workers in the same Windows logon session to eliminate shared Office telemetry
 shutdown contention (`MsoAria.dll`), hardens worker temp-directory cleanup

@@ -260,6 +260,8 @@ class ShutdownGate:
         self.name = name
         self._handle: Optional[int] = None
         self._acquired = False
+        self._acquired_monotonic: Optional[float] = None
+        self.hold_seconds: Optional[float] = None
 
     def acquire(
         self,
@@ -301,15 +303,19 @@ class ShutdownGate:
                     res = int(kernel32.WaitForSingleObject(self._handle, slice_ms))
 
                 if res == _WAIT_OBJECT_0:
+                    acquired_at = time.monotonic()
                     self._acquired = True
+                    self._acquired_monotonic = acquired_at
                     status["acquired"] = True
-                    status["wait_seconds"] = time.monotonic() - started
+                    status["wait_seconds"] = acquired_at - started
                     return status
                 if res == _WAIT_ABANDONED_0:
+                    acquired_at = time.monotonic()
                     self._acquired = True
+                    self._acquired_monotonic = acquired_at
                     status["acquired"] = True
                     status["abandoned"] = True
-                    status["wait_seconds"] = time.monotonic() - started
+                    status["wait_seconds"] = acquired_at - started
                     logger.debug(
                         "Acquired abandoned Excel shutdown gate after prior worker termination"
                     )
@@ -350,8 +356,12 @@ class ShutdownGate:
         kernel32 = _get_kernel32()
         handle = self._handle
         acquired = self._acquired
+        acquired_at = self._acquired_monotonic
         self._handle = None
         self._acquired = False
+        self._acquired_monotonic = None
+        if acquired and acquired_at is not None:
+            self.hold_seconds = max(0.0, time.monotonic() - acquired_at)
         if not handle:
             return
         try:
