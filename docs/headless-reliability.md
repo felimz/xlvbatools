@@ -50,9 +50,12 @@ through `Project`; implementation subpackages are not an alternate public API.
   past Office's deferred post-startup background initialization bursts before
   acquiring `ShutdownGate` and calling `Application.Quit`. The floor is
   measured from `DispatchEx` completion (`6.8s` default for rejected opens,
-  overridable via `XLVBA_REJECTED_OPEN_MIN_AGE`, plus a bounded `3.0s`
-  CPU-quiet tail check), adding `0.0s` overhead to normal workflows while
-  preventing `MsoUninit` forced-termination stalls.
+  overridable via `XLVBA_REJECTED_OPEN_MIN_AGE`). Monitoring begins `1.5s`
+  before the floor, checks both CPU delta (`<= 30ms`) and thread-count
+  stability, and requires `1.5s` (`6` consecutive `250ms` samples) of
+  continuous quiet whenever a startup burst or thread-count transition is
+  detected (bounded to `5.0s`), adding `0.0s` overhead to normal workflows
+  while preventing `MsoUninit` forced-termination stalls.
 - Concurrent workers in the same Windows logon session coordinate the short
   post-close `Application.Quit` -> process-exit window through a bounded,
   STA-pumping per-user Win32 named mutex (`Local\xlvbatools-excel-shutdown-v1`,

@@ -11,7 +11,7 @@ caller.
 ## Install
 
 ```powershell
-python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.5.8/xlvbatools-1.5.8-py3-none-any.whl
+python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.5.9/xlvbatools-1.5.9-py3-none-any.whl
 ```
 
 Python 3.11 through 3.15 are supported. On Windows, use
@@ -19,6 +19,14 @@ Python 3.11 through 3.15 are supported. On Windows, use
 operations require desktop Excel on Windows. Source linting and source-code
 utilities do not require Excel.
 
+Version 1.5.9 upgrades rejected-open and short-lived startup settling to
+burst-aware continuous-quiet + thread-count stability monitoring (requiring
+1.5s of continuous quiet after any detected Office startup burst instead of a
+single 250ms sample, while preserving 0.0s overhead on normal workflows), and
+extends shutdown diagnostics with full burst-tail sample histories, explicit
+process vs. post-dispatch timing origins, Office module versions, mid-wait vs.
+pre-terminate thread-ID and stack deltas, and diagnostic thread-perturbation
+checks.
 Version 1.5.8 settles rejected-open and ultra-short Excel sessions past
 Office's deferred post-startup background initialization bursts before calling
 `Application.Quit` (measured from `DispatchEx` completion with zero overhead on

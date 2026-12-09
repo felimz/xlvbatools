@@ -47,6 +47,8 @@ from xlvbatools._version import __version__
 from xlvbatools.core._shutdown_diagnostics import (
     collect_process_snapshot,
     compute_snapshot_delta,
+    get_office_module_versions,
+    get_pid_thread_count,
     get_process_times,
     rejected_open_min_age_seconds,
     shutdown_diagnostics_enabled,
@@ -250,10 +252,13 @@ class ExcelSession:
         self._com_thread_id: Optional[int] = None
         self._excel_started_monotonic: Optional[float] = None
         self._excel_ready_monotonic: Optional[float] = None
+        self._workbook_open_finished_monotonic: Optional[float] = None
         self._excel_startup_seconds: Optional[float] = None
         self._workbook_open_seconds: Optional[float] = None
         self._init_delay_seconds: Optional[float] = None
         self._open_failed: bool = False
+        self._last_quiet_monotonic: Optional[float] = None
+        self._last_non_quiet_monotonic: Optional[float] = None
 
     @staticmethod
     def _thread_has_com_apartment() -> bool:
@@ -369,8 +374,8 @@ class ExcelSession:
                         self.excel_pid,
                         expected_creation_filetime=self.excel_creation_filetime,
                         main_tid=self.excel_main_tid,
-                        include_wct=False,
-                        include_main_stack=False,
+                        include_wct=True,
+                        include_main_stack=True,
                     )
                     diagnostic_snapshots["mid_wait"]["elapsed_seconds"] = round(
                         elapsed, 3,
@@ -446,15 +451,26 @@ class ExcelSession:
         self,
         *,
         min_age: float,
-        max_burst_tail: float = 3.0,
+        max_burst_tail: float = 5.0,
         quiet_cpu_ms: float = 30.0,
         sample_interval: float = 0.25,
+        min_quiet_samples: int = 2,
+        post_burst_quiet_samples: int = 6,
+        monitor_lead_seconds: float = 1.5,
     ) -> dict[str, Any]:
         """Wait for deferred Office startup bursts to finish before Quit.
 
         Runs *before* acquiring ``ShutdownGate`` so concurrent workers settle
         in parallel without holding the cross-process shutdown mutex. Pumps STA
         messages and exits early if the owned Excel process exits on its own.
+
+        Monitoring begins ``monitor_lead_seconds`` before ``min_age`` (zero
+        extra latency on already-quiet sessions). Each sample checks both CPU
+        delta (``<= quiet_cpu_ms``) and thread-count stability. If any burst or
+        thread-count transition is observed, ``post_burst_quiet_samples``
+        consecutive quiet intervals (default 1.5s) are required before Quit so
+        a brief 250ms lull inside a multi-phase Office burst does not trigger a
+        premature ``MsoUninit`` collision.
         """
         settle_started = time.monotonic()
         origin = (
@@ -466,8 +482,18 @@ class ExcelSession:
                 else settle_started
             )
         )
+        process_origin = (
+            self._excel_started_monotonic
+            if self._excel_started_monotonic is not None
+            else origin
+        )
         age_before = max(0.0, settle_started - origin)
+        process_age_before = max(0.0, settle_started - process_origin)
         target_deadline = origin + max(0.0, min_age)
+        tail_deadline = target_deadline + max(0.0, max_burst_tail)
+        monitor_start = max(
+            settle_started, target_deadline - max(0.0, monitor_lead_seconds),
+        )
         use_handle_wait = (
             IS_WINDOWS
             and self.excel_pid is not None
@@ -482,8 +508,16 @@ class ExcelSession:
         pump_active = True
         exited_during_settle = False
         burst_tail_polls = 0
+        post_floor_polls = 0
         last_delta_cpu_ms: Optional[float] = None
         settled_quiet = False
+        burst_detected = False
+        burst_tail_timed_out = False
+        cpu_sampling_available = False
+        consecutive_quiet = 0
+        last_non_quiet_monotonic: Optional[float] = None
+        last_quiet_monotonic: Optional[float] = None
+        samples: list[dict[str, Any]] = []
 
         def _wait_slice(until: float) -> bool:
             """Sleep/pump until ``until``; return False if Excel exited."""
@@ -514,25 +548,29 @@ class ExcelSession:
                     time.sleep(slice_seconds)
 
         try:
-            # Phase A: reach the minimum Excel process age floor.
-            if time.monotonic() < target_deadline:
-                _wait_slice(target_deadline)
+            # Phase A: sleep/pump until monitoring begins (monitor_lead_seconds
+            # before the post-dispatch age floor).
+            if time.monotonic() < monitor_start:
+                _wait_slice(monitor_start)
 
-            # Phase B: confirm any active Office background CPU burst has
-            # subsided over a bounded quiet-tail window.
+            # Phase B: sample CPU + thread count across the tail of Phase A and
+            # through the bounded burst-tail window until the required
+            # continuous-quiet streak is satisfied past target_deadline.
             if (
                 not exited_during_settle
                 and self.excel_pid is not None
-                and max_burst_tail > 0
+                and (max_burst_tail > 0 or time.monotonic() < target_deadline)
             ):
                 prev_times = get_process_times(self.excel_pid)
                 if prev_times is not None:
+                    cpu_sampling_available = True
                     prev_cpu = float(prev_times["kernel_ms"]) + float(prev_times["user_ms"])
-                    tail_deadline = time.monotonic() + max_burst_tail
+                    prev_tc = get_pid_thread_count(self.excel_pid)
                     while time.monotonic() < tail_deadline:
                         sample_end = min(tail_deadline, time.monotonic() + sample_interval)
                         if not _wait_slice(sample_end):
                             break
+                        now = time.monotonic()
                         cur_times = get_process_times(self.excel_pid)
                         if cur_times is None:
                             if not is_process_running(self.excel_pid):
@@ -541,25 +579,91 @@ class ExcelSession:
                         cur_cpu = float(cur_times["kernel_ms"]) + float(cur_times["user_ms"])
                         delta_cpu = max(0.0, cur_cpu - prev_cpu)
                         prev_cpu = cur_cpu
+                        cur_tc = get_pid_thread_count(self.excel_pid)
+                        tc_delta: Optional[int] = (
+                            (cur_tc - prev_tc)
+                            if (cur_tc is not None and prev_tc is not None)
+                            else None
+                        )
+                        prev_tc = cur_tc
                         burst_tail_polls += 1
+                        if now >= target_deadline:
+                            post_floor_polls += 1
                         last_delta_cpu_ms = round(delta_cpu, 3)
-                        if delta_cpu <= quiet_cpu_ms:
+                        is_quiet = bool(
+                            delta_cpu <= quiet_cpu_ms
+                            and (tc_delta is None or tc_delta == 0)
+                        )
+                        if is_quiet:
+                            consecutive_quiet += 1
+                            last_quiet_monotonic = now
+                        else:
+                            consecutive_quiet = 0
+                            burst_detected = True
+                            last_non_quiet_monotonic = now
+                        if len(samples) < 64:
+                            samples.append({
+                                "post_dispatch_seconds": round(max(0.0, now - origin), 3),
+                                "process_age_seconds": round(max(0.0, now - process_origin), 3),
+                                "delta_cpu_ms": last_delta_cpu_ms,
+                                "thread_count": cur_tc,
+                                "thread_count_delta": tc_delta,
+                                "quiet": is_quiet,
+                                "consecutive_quiet_samples": consecutive_quiet,
+                            })
+                        required = (
+                            post_burst_quiet_samples
+                            if burst_detected
+                            else min_quiet_samples
+                        )
+                        if now >= target_deadline and consecutive_quiet >= required:
                             settled_quiet = True
                             break
+                    if (
+                        not settled_quiet
+                        and not exited_during_settle
+                        and time.monotonic() >= tail_deadline
+                    ):
+                        burst_tail_timed_out = True
+                elif time.monotonic() < target_deadline:
+                    _wait_slice(target_deadline)
         finally:
             if handle is not None:
                 close_process_handle(handle)
 
         finished = time.monotonic()
+        self._last_quiet_monotonic = last_quiet_monotonic
+        self._last_non_quiet_monotonic = last_non_quiet_monotonic
+        required_final = (
+            post_burst_quiet_samples if burst_detected else min_quiet_samples
+        )
+        seconds_since_last_non_quiet = (
+            round(max(0.0, finished - last_non_quiet_monotonic), 3)
+            if last_non_quiet_monotonic is not None
+            else None
+        )
         return {
+            "time_origin": "post_dispatch",
             "min_age_seconds": round(max(0.0, min_age), 3),
             "settle_seconds": round(max(0.0, finished - settle_started), 6),
             "excel_age_before_seconds": round(age_before, 3),
             "excel_age_after_seconds": round(max(0.0, finished - origin), 3),
+            "post_dispatch_before_seconds": round(age_before, 3),
+            "post_dispatch_after_seconds": round(max(0.0, finished - origin), 3),
+            "process_age_before_seconds": round(process_age_before, 3),
+            "process_age_after_seconds": round(max(0.0, finished - process_origin), 3),
             "burst_tail_polls": burst_tail_polls,
+            "post_floor_polls": post_floor_polls,
+            "consecutive_quiet_samples": consecutive_quiet,
+            "required_quiet_samples": required_final,
+            "burst_detected": burst_detected,
+            "seconds_since_last_non_quiet": seconds_since_last_non_quiet,
             "last_delta_cpu_ms": last_delta_cpu_ms,
             "settled_quiet": settled_quiet,
+            "burst_tail_timed_out": burst_tail_timed_out,
+            "cpu_sampling_available": cpu_sampling_available,
             "exited_during_settle": exited_during_settle,
+            "samples": samples,
         }
 
     def __enter__(self):
@@ -649,7 +753,9 @@ class ExcelSession:
                 self._open_failed = True
                 raise
             finally:
-                self._workbook_open_seconds = max(0.0, time.monotonic() - open_started)
+                open_finished = time.monotonic()
+                self._workbook_open_finished_monotonic = open_finished
+                self._workbook_open_seconds = max(0.0, open_finished - open_started)
                 # Office queues background startup callbacks during Workbooks.Open
                 # (VAL-02) that need Excel's main STA thread to be idle to finish.
                 # Always honor init_delay immediately after Open returns or raises
@@ -844,10 +950,17 @@ class ExcelSession:
         quit_hresult: Optional[int] = None
         shutdown_workbook = None
         sentinel_error: Optional[str] = None
+        sentinel_diag: dict[str, Any] = {
+            "workbook_created": False,
+            "prepare_started_utc": None,
+            "prepare_seconds": None,
+            "release_utc": None,
+        }
         # Keep Excel alive while closing its last workbook and releasing its
         # proxies. A failed Open has no target to close or protect this way.
         if self.excel is not None:
             sentinel_started = time.monotonic()
+            sentinel_diag["prepare_started_utc"] = utc_now_iso()
 
             def _prepare_sentinel() -> Any:
                 self.excel.EnableEvents = False
@@ -870,14 +983,15 @@ class ExcelSession:
                     step_name="prepare_sentinel",
                     retry_log=retry_log,
                 )
+                sentinel_diag["workbook_created"] = shutdown_workbook is not None
             except Exception as error:
                 sentinel_error = f"{type(error).__name__}: {error}"
                 logger.warning(f"Error preparing Excel shutdown workbook: {sentinel_error}")
                 shutdown_workbook = None
             finally:
-                phase_timings["sentinel_seconds"] = round(
-                    time.monotonic() - sentinel_started, 6,
-                )
+                sentinel_elapsed = round(time.monotonic() - sentinel_started, 6)
+                phase_timings["sentinel_seconds"] = sentinel_elapsed
+                sentinel_diag["prepare_seconds"] = sentinel_elapsed
         try:
             if self.wb is not None:
                 if self.save_on_exit and exc_type is None:
@@ -964,6 +1078,15 @@ class ExcelSession:
         exited_gracefully = False
         exit_wait_seconds: Optional[float] = None
         excel_exit_utc: Optional[str] = None
+        office_module_versions: dict[str, str] = {}
+        use_native_probe = (
+            IS_WINDOWS
+            and self.excel_pid is not None
+            and is_process_running is _REAL_IS_PROCESS_RUNNING
+            and time is _REAL_TIME
+        )
+        if verbose_diag and use_native_probe and self.excel_pid is not None:
+            office_module_versions = get_office_module_versions(self.excel_pid)
         try:
             # Excel's SDI HWND belongs to a workbook window. WM_CLOSE can close
             # that window without quitting the automation server, and posting
@@ -986,7 +1109,9 @@ class ExcelSession:
                     self.excel = None
                     gc.collect()
                     gc.collect()
-                    shutdown_workbook = None
+                    if shutdown_workbook is not None:
+                        shutdown_workbook = None
+                        sentinel_diag["release_utc"] = utc_now_iso()
                     gc.collect()
                     gc.collect()
                     quit_started = time.monotonic()
@@ -995,7 +1120,28 @@ class ExcelSession:
                             max(0.0, quit_started - self._excel_started_monotonic), 6,
                         )
                         phase_timings["excel_age_at_quit_seconds"] = age_at_quit
+                        phase_timings["process_age_at_quit_seconds"] = age_at_quit
                         details["excel_age_at_quit_seconds"] = age_at_quit
+                        details["process_age_at_quit_seconds"] = age_at_quit
+                    if self._excel_ready_monotonic is not None:
+                        post_dispatch_quit = round(
+                            max(0.0, quit_started - self._excel_ready_monotonic), 6,
+                        )
+                        phase_timings["post_dispatch_age_at_quit_seconds"] = post_dispatch_quit
+                        details["post_dispatch_age_at_quit_seconds"] = post_dispatch_quit
+                    if self._workbook_open_finished_monotonic is not None:
+                        post_open_quit = round(
+                            max(0.0, quit_started - self._workbook_open_finished_monotonic), 6,
+                        )
+                        phase_timings["post_open_age_at_quit_seconds"] = post_open_quit
+                    if self._last_quiet_monotonic is not None:
+                        phase_timings["quiet_to_quit_seconds"] = round(
+                            max(0.0, quit_started - self._last_quiet_monotonic), 6,
+                        )
+                    if self._last_non_quiet_monotonic is not None:
+                        phase_timings["seconds_since_last_burst_at_quit"] = round(
+                            max(0.0, quit_started - self._last_non_quiet_monotonic), 6,
+                        )
                     try:
                         self._call_teardown_step(
                             lambda: quit_dispatch.Invoke(quit_dispid, 0, 1, 0),
@@ -1076,12 +1222,11 @@ class ExcelSession:
                     )
                 self.cleanup_result["exited_gracefully"] = exited_gracefully
                 if not exited_gracefully:
-                    use_native_probe = (
-                        IS_WINDOWS
-                        and is_process_running is _REAL_IS_PROCESS_RUNNING
-                        and time is _REAL_TIME
-                    )
                     if use_native_probe:
+                        if not office_module_versions:
+                            office_module_versions = get_office_module_versions(
+                                self.excel_pid,
+                            )
                         diagnostic_snapshots["pre_terminate"] = collect_process_snapshot(
                             self.excel_pid,
                             expected_creation_filetime=self.excel_creation_filetime,
@@ -1175,6 +1320,7 @@ class ExcelSession:
                 "excel_exit_utc": excel_exit_utc,
                 "open_failed": self._open_failed,
                 "timings": phase_timings,
+                "sentinel": sentinel_diag,
                 "pre_teardown_excel_state": pre_teardown_state,
                 "com_refs_before_uninit": com_refs_before_uninit,
                 "com_refs_after_uninit": com_refs_after_uninit,
@@ -1183,6 +1329,8 @@ class ExcelSession:
                 "shutdown_gate": gate_status,
                 "process_snapshots": diagnostic_snapshots,
             }
+            if office_module_versions:
+                shutdown_diag["office_module_versions"] = office_module_versions
             if settle_info is not None:
                 shutdown_diag["startup_settle"] = settle_info
             if snapshot_delta is not None:

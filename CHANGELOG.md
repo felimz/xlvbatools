@@ -6,6 +6,44 @@ All notable changes are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.5.9] - 2026-12-08
+
+### Fixed
+
+- Upgrade startup settling in `ExcelSession._settle_startup_before_quit()` from
+  a single `250ms` quiet sample to burst-aware continuous-quiet + thread-count
+  stability monitoring, eliminating the remaining intermittent `MsoUninit`
+  deadlock when a late Office startup wave pauses briefly for one `250ms`
+  interval before resuming:
+  - Monitoring starts `1.5s` before `min_age` (zero extra latency on
+    already-quiet sessions) and checks both CPU delta (`<= 30ms`) and
+    thread-count stability (`thread_count_delta == 0`).
+  - Quiet runs require `2` consecutive quiet intervals (`0.50s`); any detected
+    CPU burst or thread-count transition resets the streak and requires `6`
+    consecutive quiet intervals (`1.50s` continuous quiet) up to a bounded
+    `5.0s` burst-tail cap.
+  - Normal sessions that opened a workbook and already exceed `5.5s`
+    post-dispatch still incur `0.0s` overhead.
+
+### Added
+
+- Extend shutdown diagnostics with complete per-interval `startup_settle["samples"]`
+  history, unambiguous dual time-origin metrics (`process_age_at_quit_seconds`,
+  `post_dispatch_age_at_quit_seconds`, `post_open_age_at_quit_seconds`,
+  `quiet_to_quit_seconds`, `seconds_since_last_burst_at_quit`, and
+  `time_origin: "post_dispatch"` while retaining `excel_age_at_quit_seconds`),
+  `sentinel` lifecycle timestamps, `office_module_versions` (`EXCEL.EXE` and
+  loaded Office DLL file versions on verbose/failure paths), 4-thread blocked
+  stack capture, `mid_wait` WCT + stack capture on stalled processes (`>= 8s`),
+  `appeared_tids`/`disappeared_tids`, `main_thread_stack_unchanged` and
+  `blocked_thread_stack_changes` in `process_snapshot_delta`, and
+  `diagnostic_thread_perturbation` confirming whether diagnostic collection
+  altered the target process's thread count.
+- Add deterministic unit simulations of deceptive `250ms` mid-burst lulls,
+  thread-count transitions, and burst-tail timeouts plus a live targeted
+  mid-burst regression (`min_age=4.6s`) in
+  `tests/test_rejected_open_shutdown.py`.
+
 ## [1.5.8] - 2026-12-08
 
 ### Fixed

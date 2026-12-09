@@ -77,11 +77,21 @@ def _assert_clean_rejected_open(
         assert timings["workbook_open_seconds"] >= 0.0
         assert timings["startup_settle_seconds"] >= 0.0
         assert timings["excel_age_at_quit_seconds"] >= 8.0
+        assert timings["process_age_at_quit_seconds"] == timings["excel_age_at_quit_seconds"]
+        assert timings["post_dispatch_age_at_quit_seconds"] >= 6.8
+        assert timings["post_open_age_at_quit_seconds"] >= 0.0
+        assert timings["quiet_to_quit_seconds"] >= 0.0
         assert timings["exit_wait_seconds"] >= 0.0
         assert timings.get("shutdown_gate_hold_seconds", 0.0) >= 0.0
+        assert diag["sentinel"]["workbook_created"] is False
+        assert diag["sentinel"]["prepare_started_utc"] is not None
+        assert "EXCEL.EXE" in (diag.get("office_module_versions") or {})
         settle = diag.get("startup_settle")
         assert isinstance(settle, dict), diag
+        assert settle["time_origin"] == "post_dispatch"
         assert settle["exited_during_settle"] is False
+        assert settle["cpu_sampling_available"] is True
+        assert isinstance(settle["samples"], list) and len(settle["samples"]) >= 2
     else:
         assert "shutdown_diagnostics" not in details
 
@@ -258,12 +268,21 @@ class TestRejectedOpenShutdownUnit:
 
         clock = {"now": 3.5}
         pumps = []
-        # Initial CPU sample, then a burst (+180ms), then quiet (+10ms).
-        cpu_samples = iter([
-            {"kernel_ms": 200.0, "user_ms": 500.0},
-            {"kernel_ms": 260.0, "user_ms": 620.0},
-            {"kernel_ms": 265.0, "user_ms": 625.0},
-        ])
+        # Simulate exact multi-phase burst with a deceptive single 250ms zero-CPU lull:
+        # initial -> burst (+180ms) -> 250ms lull (+0ms) -> burst resumes (+150ms) -> 6 quiet (+10ms each).
+        cpu_seq = [
+            (200.0, 500.0),  # baseline at monitor_start (7.0s)
+            (260.0, 620.0),  # +180ms BURST
+            (260.0, 620.0),  # +0ms deceptive single-interval lull (must NOT stop!)
+            (310.0, 720.0),  # +150ms BURST RESUMES
+            (315.0, 725.0),  # quiet #1
+            (320.0, 730.0),  # quiet #2
+            (325.0, 735.0),  # quiet #3
+            (325.0, 735.0),  # quiet #4
+            (325.0, 735.0),  # quiet #5
+            (325.0, 735.0),  # quiet #6 -> settled!
+        ]
+        cpu_iter = iter({"kernel_ms": k, "user_ms": u} for k, u in cpu_seq)
 
         def fake_sleep(seconds):
             clock["now"] += seconds
@@ -277,26 +296,94 @@ class TestRejectedOpenShutdownUnit:
         monkeypatch.setattr(
             session_module,
             "get_process_times",
-            lambda pid: next(cpu_samples, {"kernel_ms": 265.0, "user_ms": 625.0}),
+            lambda pid: next(cpu_iter, {"kernel_ms": 325.0, "user_ms": 735.0}),
         )
+        monkeypatch.setattr(session_module, "get_pid_thread_count", lambda pid: 76)
 
         session = session_module.ExcelSession("invalid.xlsm")
         session.excel_pid = 9999
         session._excel_started_monotonic = 0.0
+        session._excel_ready_monotonic = 0.0
         monkeypatch.setattr(
             session, "_pump_shutdown_messages", lambda: pumps.append(True),
         )
 
         info = session._settle_startup_before_quit(
-            min_age=8.5, max_burst_tail=3.0, quiet_cpu_ms=30.0, sample_interval=0.25,
+            min_age=8.5, max_burst_tail=5.0, quiet_cpu_ms=30.0, sample_interval=0.25,
         )
         assert info["settled_quiet"] is True
+        assert info["burst_detected"] is True
+        assert info["burst_tail_timed_out"] is False
+        assert info["cpu_sampling_available"] is True
         assert info["exited_during_settle"] is False
-        assert info["burst_tail_polls"] == 2
-        assert info["last_delta_cpu_ms"] == pytest.approx(10.0)
+        assert info["consecutive_quiet_samples"] == 6
+        assert info["required_quiet_samples"] == 6
+        assert info["burst_tail_polls"] == 9
+        assert len(info["samples"]) == 9
+        assert info["samples"][1]["quiet"] is True
+        assert info["samples"][2]["quiet"] is False
+        assert info["seconds_since_last_non_quiet"] >= 1.49
         assert info["excel_age_before_seconds"] == pytest.approx(3.5)
-        assert info["excel_age_after_seconds"] >= 8.99
+        assert info["excel_age_after_seconds"] >= 9.24
         assert len(pumps) >= 10
+
+    def test_settle_startup_resets_quiet_streak_on_thread_count_change_and_handles_timeout(
+        self, monkeypatch,
+    ):
+        from xlvbatools.core import session as session_module
+
+        clock = {"now": 6.0}
+        monkeypatch.setattr(
+            session_module,
+            "time",
+            SimpleNamespace(
+                monotonic=lambda: clock["now"],
+                sleep=lambda s: clock.__setitem__("now", clock["now"] + s),
+            ),
+        )
+        monkeypatch.setattr(session_module, "is_process_running", lambda pid: True)
+        monkeypatch.setattr(
+            session_module,
+            "get_process_times",
+            lambda pid: {"kernel_ms": 100.0, "user_ms": 200.0},  # 0ms CPU delta
+        )
+        # Thread count changes on sample 2 even though CPU delta is 0ms -> triggers burst_detected.
+        tc_iter = iter([74, 74, 76, 76, 76, 76, 76, 76, 76])
+        monkeypatch.setattr(
+            session_module, "get_pid_thread_count", lambda pid: next(tc_iter, 76),
+        )
+
+        session = session_module.ExcelSession("invalid.xlsm")
+        session.excel_pid = 9999
+        session._excel_started_monotonic = 0.0
+        session._excel_ready_monotonic = 0.0
+        monkeypatch.setattr(session, "_pump_shutdown_messages", lambda: None)
+
+        info = session._settle_startup_before_quit(
+            min_age=6.8, max_burst_tail=4.0, monitor_lead_seconds=0.8,
+        )
+        assert info["burst_detected"] is True
+        assert info["settled_quiet"] is True
+        assert info["consecutive_quiet_samples"] == 6
+        assert info["samples"][1]["thread_count_delta"] == 2
+        assert info["samples"][1]["quiet"] is False
+
+        # Continuous bursts past max_burst_tail must exit cleanly with burst_tail_timed_out=True.
+        clock["now"] = 6.8
+        cpu_counter = {"v": 0.0}
+
+        def hot_cpu(_pid):
+            cpu_counter["v"] += 100.0
+            return {"kernel_ms": cpu_counter["v"], "user_ms": 0.0}
+
+        monkeypatch.setattr(session_module, "get_process_times", hot_cpu)
+        monkeypatch.setattr(session_module, "get_pid_thread_count", lambda pid: 76)
+        timed = session._settle_startup_before_quit(
+            min_age=6.8, max_burst_tail=0.75, monitor_lead_seconds=0.0,
+        )
+        assert timed["settled_quiet"] is False
+        assert timed["burst_tail_timed_out"] is True
+        assert timed["burst_detected"] is True
 
     def test_settle_startup_exits_early_if_process_terminates(self, monkeypatch):
         from xlvbatools.core import session as session_module
@@ -357,14 +444,30 @@ class TestRejectedOpenShutdownUnit:
             "identity_matches_launch": True,
             "elapsed_seconds": 8.0,
             "process_times": {"kernel_ms": 100.0, "user_ms": 300.0},
-            "thread_state": {"thread_count": 72},
+            "thread_state": {
+                "thread_count": 72,
+                "thread_ids": [10, 20, 30],
+                "main_thread_stack": ["ntdll!ZwWaitForMultipleObjects", "mso20+0x1"],
+                "blocked_thread_stacks": {
+                    "20": ["ntdll!NtWaitForSingleObject", "mso30+0x83d33"],
+                    "30": ["win32u!Wait"],
+                },
+            },
             "windows": [{"hwnd": 1, "class_name": "XLMAIN", "visible": False, "title": "Excel"}],
         }
         pre = {
             "identity_matches_launch": True,
             "elapsed_seconds": 20.0,
             "process_times": {"kernel_ms": 250.0, "user_ms": 950.0},
-            "thread_state": {"thread_count": 76},
+            "thread_state": {
+                "thread_count": 76,
+                "thread_ids": [10, 20, 40],
+                "main_thread_stack": ["ntdll!ZwWaitForMultipleObjects", "mso20+0x1"],
+                "blocked_thread_stacks": {
+                    "20": ["ntdll!NtWaitForSingleObject", "mso30+0x83d33"],
+                    "40": ["shcore!Wait"],
+                },
+            },
             "windows": [{"hwnd": 1, "class_name": "XLMAIN", "visible": False, "title": "Excel"}],
         }
         delta = compute_snapshot_delta(mid, pre)
@@ -374,6 +477,14 @@ class TestRejectedOpenShutdownUnit:
             "user_ms_delta": 650.0,
             "total_cpu_ms_delta": 800.0,
             "thread_count_delta": 4,
+            "appeared_tids": [40],
+            "disappeared_tids": [30],
+            "main_thread_stack_unchanged": True,
+            "blocked_thread_stack_changes": {
+                "20": "unchanged",
+                "30": "disappeared",
+                "40": "appeared",
+            },
             "windows_unchanged": True,
             "window_count_delta": 0,
         }
@@ -562,6 +673,33 @@ class TestRejectedOpenShutdownLive:
             for (p, sha), fut in zip(damaged_paths, bad_futs, strict=True):
                 res = fut.result(timeout=180)
                 _assert_clean_rejected_open(res, expected_path=p, expected_sha256=sha)
+
+    def test_rejected_open_targeted_mid_burst_settle_rides_out_active_wave(
+        self, tmp_path, monkeypatch,
+    ):
+        """Setting min_age=4.6s deliberately lands inside Office's Wave 3 burst and exercises multi-poll settling."""
+        monkeypatch.setenv("XLVBA_SHUTDOWN_DIAGNOSTICS", "1")
+        monkeypatch.setenv("XLVBA_REJECTED_OPEN_MIN_AGE", "4.6")
+        bad = tmp_path / "mid_burst_invalid.xlsm"
+        bad.write_bytes(b"not an Excel workbook")
+        bad_sha = _sha256(bad)
+
+        res = Project.open(bad).run("NeverRuns", timeout=60, save=False)
+        assert res.success is False
+        assert res.phase == "workbook_open"
+        assert res.attempt_count == 1
+        assert res.diagnostics.com_error["hresult"] == -2147352567
+        cleanup = res.require_clean_shutdown()
+        assert cleanup.is_clean
+        assert _sha256(bad) == bad_sha
+        diag = cleanup.details["shutdown_diagnostics"]
+        settle = diag["startup_settle"]
+        assert settle["cpu_sampling_available"] is True
+        assert settle["burst_detected"] is True
+        assert settle["burst_tail_polls"] >= 6
+        assert settle["consecutive_quiet_samples"] >= 6
+        assert settle["settled_quiet"] is True
+        assert len(settle["samples"]) >= 6
 
 
 @pytest.mark.excel

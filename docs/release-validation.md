@@ -495,3 +495,43 @@ pre-terminate process snapshot deltas:
   (3 ops), and 60 damaged-workbook reproducer runs (30 default `2.377s` median
   + 30 verbose `2.375s` median vs. 18/30 = 60.0% forced terminations on
   published `1.5.7`).
+
+## v1.5.9 validation record
+
+The `v1.5.9` patch release resolves the remaining multi-poll `MsoUninit`
+deadlock observed when a late Office startup wave paused for a single `250ms`
+zero-CPU interval before resuming (`mso20win32client.dll` + `mso30win32client.dll`
+/ `mso98win32client.dll` infinite waits persisting even after Python worker
+process exit). It upgrades startup settling to burst-aware continuous-quiet +
+thread-count stability monitoring (`1.5s` continuous quiet after any detected
+burst, monitoring started `1.5s` before the floor for zero extra latency on
+quiet sessions) and adds full sample histories, unambiguous process vs.
+post-dispatch timing origins, Office module versions, thread-ID and stack
+deltas, and diagnostic thread-perturbation checks:
+
+- clean Ruff (`ruff check src tests scripts`), full-package
+  `mypy src/xlvbatools` (60 source files, zero issues), documentation/template
+  parity, and 525 passing offline tests;
+- PEP 517 build-isolated distribution contract test passing in a clean consumer
+  environment;
+- all 41 live Excel acceptance tests passing in parallel (`--workers 3`,
+  439.5 seconds, including the targeted mid-burst `min_age=4.6s` regression)
+  and all 8 lifecycle stress tests passing in parallel (`--profile release
+  --workers 3`, 337.9 seconds) with zero forced terminations and zero native
+  COM finalizer diagnostics;
+- 220/220 graceful exits (zero forced terminations, zero surviving owned PIDs,
+  zero unexpected dialogs) in packaged-wheel stress qualification: 50 isolated
+  default (`2.416s` median exit wait), 50 isolated verbose (`2.436s` median,
+  `2.500s` max, 9 natural late bursts caught cleanly), 20 targeted mid-burst
+  runs at `min_age=4.6s` (20/20 active Wave 3 bursts caught cleanly, `2.432s`
+  median, `2.821s` max), 20 three-worker parallel rounds (60 ops, `2.445s`
+  median), and 10 four-worker mixed valid + rejected rounds (40 ops);
+- downstream consumer qualification against the packaged candidate wheel in an
+  isolated environment passing 202/202 audited Excel operations with zero
+  forced terminations and zero surviving owned PIDs across the full release
+  suite (45 ops), 38/38 engineering qualification (34 ops), 20 consecutive
+  3-worker focused rounds (60 ops, `0.000s` median/max settle overhead,
+  `2.660s` median exit wait), live compile + 40/40 VBA source diff +
+  screenshot capture (3 ops), and 60 damaged-workbook reproducer runs (30
+  default `2.456s` median + 30 verbose `2.496s` median, 16 natural bursts
+  caught and settled cleanly with `0` forced terminations).

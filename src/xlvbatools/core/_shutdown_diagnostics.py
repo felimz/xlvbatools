@@ -274,6 +274,7 @@ if IS_WINDOWS:
     _advapi32: Any = ctypes.WinDLL("advapi32", use_last_error=True)
     _psapi: Any = ctypes.WinDLL("psapi", use_last_error=True)
     _dbghelp: Any = ctypes.WinDLL("dbghelp", use_last_error=True)
+    _version: Any = ctypes.WinDLL("version", use_last_error=True)
 
     _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _kernel32.OpenProcess.restype = wintypes.HANDLE
@@ -365,6 +366,50 @@ if IS_WINDOWS:
         wintypes.DWORD,
     ]
     _psapi.GetModuleBaseNameW.restype = wintypes.DWORD
+    _psapi.GetModuleFileNameExW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.HMODULE,
+        ctypes.c_wchar_p,
+        wintypes.DWORD,
+    ]
+    _psapi.GetModuleFileNameExW.restype = wintypes.DWORD
+
+    _version.GetFileVersionInfoSizeW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _version.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+    _version.GetFileVersionInfoW.argtypes = [
+        ctypes.c_wchar_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    _version.GetFileVersionInfoW.restype = wintypes.BOOL
+    _version.VerQueryValueW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_wchar_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.UINT),
+    ]
+    _version.VerQueryValueW.restype = wintypes.BOOL
+
+    class _VS_FIXEDFILEINFO(ctypes.Structure):
+        _fields_ = [
+            ("dwSignature", wintypes.DWORD),
+            ("dwStrucVersion", wintypes.DWORD),
+            ("dwFileVersionMS", wintypes.DWORD),
+            ("dwFileVersionLS", wintypes.DWORD),
+            ("dwProductVersionMS", wintypes.DWORD),
+            ("dwProductVersionLS", wintypes.DWORD),
+            ("dwFileFlagsMask", wintypes.DWORD),
+            ("dwFileFlags", wintypes.DWORD),
+            ("dwFileOS", wintypes.DWORD),
+            ("dwFileType", wintypes.DWORD),
+            ("dwFileSubtype", wintypes.DWORD),
+            ("dwFileDateMS", wintypes.DWORD),
+            ("dwFileDateLS", wintypes.DWORD),
+        ]
 
     _dbghelp.SymInitializeW.argtypes = [wintypes.HANDLE, ctypes.c_wchar_p, wintypes.BOOL]
     _dbghelp.SymInitializeW.restype = wintypes.BOOL
@@ -399,6 +444,7 @@ else:
     _advapi32 = None
     _psapi = None
     _dbghelp = None
+    _version = None
 
 
 def get_process_times(pid: int) -> Optional[dict[str, Any]]:
@@ -574,21 +620,24 @@ def _walk_thread_stack_modules(pid: int, tid: int, *, max_frames: int = 24) -> l
         _kernel32.CloseHandle(proc)
 
 
-def collect_pid_thread_diagnostics(
-    pid: int,
-    *,
-    main_tid: Optional[int] = None,
-    include_wct: bool = True,
-    include_main_stack: bool = False,
-    max_reported_threads: int = 12,
-) -> dict[str, Any]:
-    """Summarize threads and optional Wait Chain Traversal for one exact PID."""
+_OFFICE_VERSION_MODULES = frozenset({
+    "excel.exe",
+    "mso.dll",
+    "mso20win32client.dll",
+    "mso30win32client.dll",
+    "mso40uiwin32client.dll",
+    "mso98win32client.dll",
+    "msoaria.dll",
+})
+
+
+def _snapshot_pid_tids(pid: int) -> Optional[list[int]]:
+    """Return all thread IDs owned strictly by ``pid`` using Toolhelp32."""
     if not IS_WINDOWS or _kernel32 is None or not isinstance(pid, int) or pid <= 0:
-        return {}
+        return None
     snap = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
     if snap == _INVALID_HANDLE_VALUE or not snap:
-        return {}
-
+        return None
     tids: list[int] = []
     try:
         entry = _THREADENTRY32()
@@ -599,13 +648,108 @@ def collect_pid_thread_diagnostics(
                     tids.append(int(entry.th32ThreadID))
                 if not _kernel32.Thread32Next(snap, ctypes.byref(entry)):
                     break
+        return tids
     except Exception:
-        return {}
+        return None
     finally:
         _kernel32.CloseHandle(snap)
 
+
+def get_pid_thread_count(pid: int) -> Optional[int]:
+    """Return the live thread count for one exact PID, or None if unavailable."""
+    tids = _snapshot_pid_tids(pid)
+    return len(tids) if tids is not None else None
+
+
+def _file_version_string(file_path: str) -> Optional[str]:
+    """Read the Win32 fixed file version string (a.b.c.d) from an executable/DLL."""
+    if not IS_WINDOWS or _version is None or not file_path:
+        return None
+    try:
+        dummy = wintypes.DWORD(0)
+        size = int(_version.GetFileVersionInfoSizeW(file_path, ctypes.byref(dummy)))
+        if size <= 0:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        if not _version.GetFileVersionInfoW(file_path, 0, size, buf):
+            return None
+        val_ptr = ctypes.c_void_p()
+        val_len = wintypes.UINT(0)
+        if not _version.VerQueryValueW(
+            buf, "\\", ctypes.byref(val_ptr), ctypes.byref(val_len),
+        ):
+            return None
+        if not val_ptr.value or val_len.value < ctypes.sizeof(_VS_FIXEDFILEINFO):
+            return None
+        ffi = _VS_FIXEDFILEINFO.from_address(val_ptr.value)
+        return (
+            f"{(ffi.dwFileVersionMS >> 16) & 0xFFFF}."
+            f"{ffi.dwFileVersionMS & 0xFFFF}."
+            f"{(ffi.dwFileVersionLS >> 16) & 0xFFFF}."
+            f"{ffi.dwFileVersionLS & 0xFFFF}"
+        )
+    except Exception:
+        return None
+
+
+def get_office_module_versions(pid: int) -> dict[str, str]:
+    """Return file versions for Excel and key Office DLLs loaded in ``pid``."""
+    if (
+        not IS_WINDOWS
+        or _kernel32 is None
+        or _psapi is None
+        or _version is None
+        or not isinstance(pid, int)
+        or pid <= 0
+    ):
+        return {}
+    proc = _kernel32.OpenProcess(_PROCESS_QUERY_INFORMATION | _PROCESS_VM_READ, False, pid)
+    if not proc:
+        return {}
+    versions: dict[str, str] = {}
+    try:
+        arr = (wintypes.HMODULE * 512)()
+        needed = wintypes.DWORD(0)
+        if not _psapi.EnumProcessModules(proc, arr, ctypes.sizeof(arr), ctypes.byref(needed)):
+            return {}
+        count = min(needed.value // ctypes.sizeof(wintypes.HMODULE), 512)
+        for idx in range(count):
+            base_buf = ctypes.create_unicode_buffer(256)
+            if not _psapi.GetModuleBaseNameW(proc, arr[idx], base_buf, 256):
+                continue
+            base_name = base_buf.value
+            if base_name.lower() not in _OFFICE_VERSION_MODULES:
+                continue
+            path_buf = ctypes.create_unicode_buffer(1024)
+            if not _psapi.GetModuleFileNameExW(proc, arr[idx], path_buf, 1024):
+                continue
+            ver = _file_version_string(path_buf.value)
+            if ver:
+                versions[base_name] = ver
+        return versions
+    except Exception:
+        return versions
+    finally:
+        _kernel32.CloseHandle(proc)
+
+
+def collect_pid_thread_diagnostics(
+    pid: int,
+    *,
+    main_tid: Optional[int] = None,
+    include_wct: bool = True,
+    include_main_stack: bool = False,
+    max_reported_threads: int = 12,
+) -> dict[str, Any]:
+    """Summarize threads and optional Wait Chain Traversal for one exact PID."""
+    tids = _snapshot_pid_tids(pid)
+    if tids is None:
+        return {}
+
+    tids_before_set = set(tids)
     report: dict[str, Any] = {
         "thread_count": len(tids),
+        "thread_ids": sorted(tids),
     }
     if main_tid is not None:
         report["main_tid"] = main_tid
@@ -698,7 +842,7 @@ def collect_pid_thread_diagnostics(
             stack = _walk_thread_stack_modules(pid, main_tid)
             if stack:
                 report["main_thread_stack"] = stack
-        # Also capture up to 3 highest-CPU blocked non-main threads right before
+        # Also capture up to 4 highest-CPU blocked non-main threads right before
         # forced termination so cross-thread waits (e.g. OfficeWebServiceApi or
         # deferred Office initialization workers) expose both sides of the wait.
         extra_stacks: dict[str, list[str]] = {}
@@ -716,10 +860,22 @@ def collect_pid_thread_diagnostics(
             stack = _walk_thread_stack_modules(pid, tid, max_frames=20)
             if stack:
                 extra_stacks[str(tid)] = stack
-            if len(extra_stacks) >= 3:
+            if len(extra_stacks) >= 4:
                 break
         if extra_stacks:
             report["blocked_thread_stacks"] = extra_stacks
+
+    if include_wct or include_main_stack:
+        tids_after = _snapshot_pid_tids(pid)
+        if tids_after is not None:
+            tids_after_set = set(tids_after)
+            report["diagnostic_thread_perturbation"] = {
+                "thread_count_before": len(tids),
+                "thread_count_after": len(tids_after),
+                "altered_thread_count": len(tids_after) != len(tids),
+                "new_tids_during_collection": sorted(tids_after_set - tids_before_set),
+                "gone_tids_during_collection": sorted(tids_before_set - tids_after_set),
+            }
     return report
 
 
@@ -803,6 +959,31 @@ def compute_snapshot_delta(
             delta["thread_count_delta"] = int(pre_threads["thread_count"]) - int(
                 mid_threads["thread_count"]
             )
+        mid_tids = mid_threads.get("thread_ids")
+        pre_tids = pre_threads.get("thread_ids")
+        if isinstance(mid_tids, list) and isinstance(pre_tids, list):
+            mid_set = {int(t) for t in mid_tids}
+            pre_set = {int(t) for t in pre_tids}
+            delta["appeared_tids"] = sorted(pre_set - mid_set)
+            delta["disappeared_tids"] = sorted(mid_set - pre_set)
+        mid_main_stack = mid_threads.get("main_thread_stack")
+        pre_main_stack = pre_threads.get("main_thread_stack")
+        if isinstance(mid_main_stack, list) and isinstance(pre_main_stack, list):
+            delta["main_thread_stack_unchanged"] = mid_main_stack == pre_main_stack
+        mid_blk = mid_threads.get("blocked_thread_stacks")
+        pre_blk = pre_threads.get("blocked_thread_stacks")
+        if isinstance(mid_blk, dict) and isinstance(pre_blk, dict):
+            changes: dict[str, str] = {}
+            for tid_key in sorted(set(mid_blk) | set(pre_blk)):
+                if tid_key in mid_blk and tid_key in pre_blk:
+                    changes[tid_key] = (
+                        "unchanged" if mid_blk[tid_key] == pre_blk[tid_key] else "changed"
+                    )
+                elif tid_key in pre_blk:
+                    changes[tid_key] = "appeared"
+                else:
+                    changes[tid_key] = "disappeared"
+            delta["blocked_thread_stack_changes"] = changes
 
     mid_windows = mid_wait.get("windows")
     pre_windows = pre_terminate.get("windows")
