@@ -1,81 +1,72 @@
 ---
-description: Run ordered macros, range writes, and inspection in one isolated Excel session.
+description: Run a trusted macro or validate dependent input, calculation and inspection steps in one owned Excel session.
 ---
 
-# One-Session Excel Workflow
+# Choose a session and save policy
 
-Use this workflow when later steps depend on workbook state produced by earlier
-steps. Independent tasks should remain independent `Project` operations.
+Use [inspection](workbook.md) for a simple read. For execution, verify the
+workbook and macro identity, required inputs, expected outputs and external
+effects. Isolate files or services the macro can change. No-save controls
+the library's final save only. VBA can perform its own writes.
 
-## Python
+## One macro
 
-```python
-from xlvbatools import InspectStep, MacroStep, ModifyStep, Project
+`run` defaults to saving. For a check, always specify `--no-save` or
+`save=False`. Repeat `--named-range` for each input. Valid JSON values are
+typed. Use `--visible` only for an intended visible run.
 
-project = Project.from_config()
-result = project.workflow(
-    [
-        MacroStep("retrieve", "OnRetrieve", {"FilePath": "model/input.r3d"}),
-        ModifyStep("inputs", "Input", {"C102:C104": [[0.1], [0.0], [-0.1]]}),
-        MacroStep("calculate", "OnCalculate"),
-        InspectStep("results", ("Input",), include_screenshots=False),
-    ],
-    timeout=240,
-    save=False,
-)
-workflow = result.require_success()
-result.require_clean_shutdown()
-inspection = workflow.step("results").data
+```powershell
+xlvba run OnCalculate --named-range InputValue=42 --no-save --timeout 120
 ```
 
-## CLI
+A separate read after a no-save run cannot see discarded changes. If the
+answer depends on the in-memory result, use the shared session below **in
+place of** the single run.
 
-Store the typed request in `workflow.json`:
+## Set inputs, calculate and observe
+
+Adapt the example to the real sheets and expected result. Validate against
+`xlvba help workflow`. Save this request as `workflow.json` in a scratch
+directory and pass its path to the CLI.
 
 ```json
 {
   "workflow_schema_version": "1.0",
   "steps": [
-    {"id": "retrieve", "kind": "macro", "macro": "OnRetrieve"},
-    {
-      "id": "inputs",
-      "kind": "modify",
-      "sheet": "Input",
-      "values": {"C102:C104": [[0.1], [0.0], [-0.1]]}
-    },
+    {"id": "inputs", "kind": "modify", "sheet": "Input", "values": {"B2": 42}},
     {"id": "calculate", "kind": "macro", "macro": "OnCalculate"},
-    {
-      "id": "results",
-      "kind": "inspect",
-      "sheets": ["Input"],
-      "include_data": true,
-      "include_screenshots": false
-    }
+    {"id": "results", "kind": "inspect", "sheets": ["Results"],
+     "cell_range": "B2:B4", "include_data": true, "include_screenshots": false}
   ]
 }
 ```
 
 ```powershell
-& .\.venv\Scripts\xlvba.exe help workflow
-& .\.venv\Scripts\xlvba.exe workflow --file workflow.json `
-  --no-save --timeout 240
+xlvba workflow --file workflow.json --no-save --timeout 240
 ```
 
-Parse the default JSON envelope. Use `--text` or `--table` only when a person
-requested presentation output.
+The equivalent Python request uses [checked_native](../rules/python-rules.md)
+from the wrapper example.
 
-## Acceptance and safety
+```python
+from xlvbatools import InspectStep, MacroStep, ModifyStep, Project
 
-- The complete request is validated before Excel starts.
-- Steps run in order through one owned Excel process and workbook open.
-- The first failed step stops execution; remaining steps are `not_run`.
-- `save=False` and `--no-save` are the defaults. Saving occurs exactly once
-  after all steps succeed when explicitly requested.
-- One timeout covers the whole workflow. Do not add another startup retry.
-- Check `diagnostics.progress` to identify the active step after a timeout.
-- A workflow is not a transaction. Use disposable copies of the workbook and
-  external inputs when VBA can write files or call other systems.
-- Hidden worksheet screenshots remain excluded unless explicitly requested.
-- Partial rich-text runs remain excluded unless `include_rich_text` is
-  explicitly enabled; collection is bounded per cell.
-- Never terminate Excel globally; only xlvbatools may clean up its owned PID.
+project = Project.from_config()
+steps = [
+    ModifyStep("inputs", "Input", {"B2": 42}),
+    MacroStep("calculate", "OnCalculate"),
+    InspectStep("results", ("Results",), cell_range="B2:B4", include_screenshots=False),
+]
+result = project.workflow(steps, timeout=240, save=False)
+inspection = checked_native(result).step("results").data
+```
+
+## Verify
+
+One deadline covers the request. Validation precedes launch. The first
+failed step stops later steps, recorded as `not_run`. Inspect `failed_step_id`,
+step status, progress and both lifecycle reports before diagnosing the cause.
+Compare the observed results with the expected values. With `--save` the
+library saves once after all steps succeed. Check `save_requested` and `saved`
+and read back the persisted result. For any failure, account for external
+side effects before considering another execution.

@@ -304,6 +304,7 @@ def test_agents_install_is_incremental_and_force_is_scoped(tmp_path, monkeypatch
     assert first["data"]["skipped"] == []
 
     agents_file = tmp_path / ".agents/AGENTS.md"
+    original = agents_file.read_bytes()
     agents_file.write_text("project customization", encoding="utf-8")
     custom_file = tmp_path / ".agents/project-only.md"
     custom_file.write_text("keep me", encoding="utf-8")
@@ -316,7 +317,7 @@ def test_agents_install_is_incremental_and_force_is_scoped(tmp_path, monkeypatch
     main(["agents", "install", "--force"])
     forced = json.loads(capsys.readouterr().out)
     assert "AGENTS.md" in forced["data"]["overwritten"]
-    assert "xlvbatools v1 - Agent Guide" in agents_file.read_text(encoding="utf-8")
+    assert agents_file.read_bytes() == original
     assert custom_file.read_text(encoding="utf-8") == "keep me"
 
 

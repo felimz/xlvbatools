@@ -123,6 +123,22 @@ def test_built_wheel_exposes_public_wrapper_api(request, tmp_path):
     assert agent_install.returncode == 0, agent_install.stdout + agent_install.stderr
     install_payload = json.loads(agent_install.stdout)
     assert install_payload["operation"] == "agents_install"
-    assert (outside / ".agents/AGENTS.md").is_file()
-    assert (outside / ".agents/workflows/get-started.md").is_file()
-    assert (outside / ".agents/workflows/excel-workflow.md").is_file()
+    templates = project_root / "src/xlvbatools/templates/agents"
+    expected = {
+        path.relative_to(templates).as_posix(): path.read_bytes()
+        for path in templates.rglob("*.md")
+    }
+    assert install_payload["data"]["installed"] == sorted(expected)
+    for relative, contents in expected.items():
+        assert (outside / ".agents" / relative).read_bytes() == contents, relative
+    for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "xlvbatools.toml"):
+        assert not (outside / name).exists()
+
+    guidance = subprocess.run(
+        [str(consumer_xlvba), "agents"], cwd=outside, check=True,
+        capture_output=True, text=True, timeout=30,
+    )
+    routes = json.loads(guidance.stdout)["data"]
+    assert set(routes["read_order"] + list(routes["task_guides"].values())) == {
+        f".agents/{relative}" for relative in expected
+    }

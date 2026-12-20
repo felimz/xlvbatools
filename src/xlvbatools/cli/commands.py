@@ -1068,21 +1068,38 @@ def _cmd_agents(args):
                 f"Installed {len(output.installed)}, overwritten "
                 f"{len(output.overwritten)}, skipped {len(output.skipped)} files."
             )
-            print("Read .agents/AGENTS.md first, then commit any project customizations.")
+            print(f"Start with {os.path.join(output.destination, 'AGENTS.md')}.")
         return
 
+    task_guides = {
+        "setup": ".agents/workflows/get-started.md",
+        "source_review": ".agents/workflows/source-review.md",
+        "vba_sync": ".agents/workflows/vba-edit.md",
+        "inspection_and_edits": ".agents/workflows/workbook.md",
+        "macro_and_workflow": ".agents/workflows/excel-workflow.md",
+        "diagnosis": ".agents/workflows/vba-debug.md",
+        "setup_skill": ".agents/skills/get-started/SKILL.md",
+        "source_review_skill": ".agents/skills/source-review/SKILL.md",
+        "vba_sync_skill": ".agents/skills/vba-edit/SKILL.md",
+        "inspection_and_edits_skill": ".agents/skills/workbook/SKILL.md",
+        "macro_and_workflow_skill": ".agents/skills/excel-workflow/SKILL.md",
+        "diagnosis_skill": ".agents/skills/vba-debug/SKILL.md",
+        "python": ".agents/rules/python-rules.md",
+        "vba": ".agents/rules/vba-rules.md",
+    }
     guidance = {
         "public_boundary": ["xlvbatools.Project", "xlvba CLI"],
         "private_boundaries": ["raw COM sessions", "worker transport files"],
         "read_order": [
             ".agents/AGENTS.md",
             ".agents/skills/xlvba-toolchain/SKILL.md",
-            ".agents/rules/python-rules.md or vba-rules.md",
-            ".agents/workflows/vba-edit.md or vba-debug.md",
         ],
+        "task_guides": task_guides,
         "safety_requirements": [
             "never terminate Excel globally",
-            "require operation success and clean owned-process shutdown",
+            "check the requested result, graceful Excel shutdown and worker exit",
+            "compare workbook and source before overwriting either",
+            "run defaults to save, workflow defaults to no-save",
             "render hidden worksheets only when explicitly requested",
             "use the repository .venv and pin exact versions or revisions",
         ],
@@ -1112,6 +1129,17 @@ def _cmd_agents(args):
     if _is_machine(args):
         _print_result_json(result)
         return
+    if _is_table(args):
+        rows = []
+        for category, values in guidance.items():
+            if isinstance(values, dict):
+                rows.extend((f"{category}.{key}", value) for key, value in values.items())
+            elif isinstance(values, list):
+                rows.extend((category, value) for value in values)
+            else:
+                rows.append((category, values))
+        _print_table(("category", "value"), rows)
+        return
     help_text = """xlvbatools v1 agent integration
 
 Application automation uses xlvbatools.Project or the xlvba CLI. Raw COM
@@ -1127,26 +1155,13 @@ The destination is .agents/ (plural). Installation copies missing packaged
 files and preserves existing files. Use --force only to overwrite packaged
 file paths; project-specific extra files are never deleted.
 
-Read in this order:
+Start here:
     .agents/AGENTS.md
     .agents/skills/xlvba-toolchain/SKILL.md
-    .agents/rules/python-rules.md or vba-rules.md
-    .agents/workflows/vba-edit.md or vba-debug.md
 
-Safety requirements:
-  - never terminate Excel globally;
-  - require operation success and clean owned-process shutdown;
-  - render hidden worksheets only when explicitly requested;
-  - use the repository .venv and pin exact released versions or revisions.
+Choose the relevant guide:
 """
-    if _is_table(args):
-        _print_table(
-            ("category", "value"),
-            (
-                (category, value)
-                for category, values in guidance.items()
-                for value in (values if isinstance(values, list) else [values])
-            ),
-        )
-    else:
-        print(help_text)
+    help_text += "\n".join(f"    {task}: {path}" for task, path in task_guides.items())
+    help_text += "\n\nSafety requirements:\n"
+    help_text += "\n".join(f"  - {rule}" for rule in guidance["safety_requirements"])
+    print(help_text)

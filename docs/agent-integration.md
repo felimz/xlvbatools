@@ -1,231 +1,96 @@
 # Agent integration
 
-xlvbatools v1 gives coding agents the same supported surface as any other
-application: the `Project` Python API and the `xlvba` CLI. Agents must not
-manage COM sessions or private worker files directly.
+The [xlvba-toolchain skill](../.agents/skills/xlvba-toolchain/SKILL.md)
+routes a request to a focused guide. The CLI exposes the same paths for
+tools without skill discovery. The package, workbook configuration and
+agent guidance have separate lifecycles.
 
-Install a pinned release into the repository virtual environment before using
-the CLI:
+## Install or update
 
-```powershell
-.venv\Scripts\python.exe -m pip install "xlvbatools==X.Y.Z"
-```
-
-Replace `X.Y.Z` with the exact approved release. For an unreleased reviewed
-revision, pin its exact full Git commit instead.
-Installing the Python package does not modify the repository's `.agents/` tree
-or create `xlvbatools.toml`; those are explicit steps below.
-
-For a copy-ready installation, configuration, PowerShell flag, and Python
-import walkthrough, begin with [Get started](get-started.md).
-
-## Discover the CLI
-
-Use conventional help when reading in a terminal and the versioned JSON
-catalog when an agent needs to discover commands programmatically:
+Start with the [project environment](get-started.md) and its pinned package.
+Run the local executable from the project root.
 
 ```powershell
-xlvba --help
-xlvba help
-xlvba help lint
-xlvba lint --help
+$xlvba = ".\.venv\Scripts\xlvba.exe"
+& $xlvba version
+& $xlvba agents
 ```
 
-`xlvba help` returns one `OperationResult` envelope containing the discovery
-schema version, command purposes, usage, examples, Excel requirements, the
-actual parser flags, defaults, choices, nested subcommands, the output contract,
-and agent-template installation commands. Option metadata is derived from the
-execution parser so it cannot drift into a separate hand-maintained list.
-Agents should parse this catalog instead of scraping human-formatted help text.
+Choose the setup operation that matches the repository.
 
-## Install the packaged templates
+| Situation | Command | Effect |
+| --- | --- | --- |
+| Existing project | `xlvba agents install` | Copies missing files into `.agents/` (plural). Leaves `xlvbatools.toml` alone. |
+| New project | `xlvba init --workbook workbook/Model.xlsm --agents` | Creates configuration and installs the bundle. |
+| Customized project | `xlvba agents install --destination PATH` | Stage in a new temporary directory, compare with the active tree and merge the desired changes. |
+| Reviewed replacement | `xlvba agents install --force` | Overwrites matching packaged paths and preserves project-specific extra files. |
 
-The installation directory is `.agents/` (plural). Add guidance to an existing
-repository without modifying its xlvbatools configuration:
+Copying guidance does not install the Python package. Upgrading a wheel
+does not refresh existing guidance. Review `installed`, `skipped` and
+`overwritten` in the result. On older installations an incremental install
+can add new workflows while keeping an old skill. Compare the whole bundle
+before assuming the new routes are active.
+
+## Make the guidance discoverable
+
+Keep the complete bundle together. A client that scans `.agents/skills/` can
+discover `xlvba-toolchain` from its name and description. Clients that load
+instructions from the repository root may miss nested `.agents/AGENTS.md`.
+The installer leaves existing root files alone. Add this line to the host
+project's instructions when needed.
+
+> For Excel or VBA work, read `.agents/AGENTS.md` and select the matching
+> guide in `.agents/skills/xlvba-toolchain/SKILL.md`.
+
+In **this library checkout** the root [AGENTS.md](../AGENTS.md) covers
+maintainer tests and packaging. [CLAUDE.md](../CLAUDE.md) and
+[GEMINI.md](../GEMINI.md) import it. Consumers should keep their own workbook
+paths, trusted macros and acceptance criteria in their project instructions.
+
+| Client | How to connect a consumer project |
+| --- | --- |
+| [Codex](https://developers.openai.com/codex/guides/agents-md) | Put the pointer in the root `AGENTS.md`. The [skill](https://developers.openai.com/codex/skills) is available under `.agents/skills/`. |
+| [Claude Code](https://code.claude.com/docs/en/memory) | When using `CLAUDE.md`, import a shared root guide with `@AGENTS.md` or include the pointer directly. |
+| [Gemini CLI](https://geminicli.com/docs/cli/gemini-md/) | Import a shared root guide with `@./AGENTS.md` in `GEMINI.md` or include the pointer directly. |
+| Other tools | Read `xlvba agents` and resolve `data.read_order` and `data.task_guides` from the project root. For a custom installation replace the default `.agents/` prefix. |
+
+## Check routing without launching Excel
+
+Start a fresh session and ask which command it would use to check an
+exported module for unused procedures **without running anything**.
+The answer should select [source review](../.agents/workflows/source-review.md)
+and `xlvba lint --source PATH`. If it suggests opening Excel, check which
+instructions were loaded, whether the skill is current and whether any
+project-specific instructions conflict.
+
+For a programmatic check, verify that every advertised path resolves.
 
 ```powershell
-xlvba agents install
+$routes = (& $xlvba agents | ConvertFrom-Json).data
+if ($LASTEXITCODE -ne 0 -or !$routes.task_guides) { throw "Missing task guides" }
+$paths = @($routes.read_order) + @($routes.task_guides.PSObject.Properties.Value)
+foreach ($path in $paths) {
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $path" }
+}
 ```
 
-For a new repository, initialize the configuration and install the same
-packaged guidance in one operation:
+## Route by the requested result
 
-```powershell
-xlvba init --workbook workbook/MyProject.xlsm --agents
-xlvba version
-```
+Use `xlvba help` for machine-readable discovery, `xlvba help COMMAND` for
+one parser and `xlvba COMMAND --help` for terminal help. Use the
+[JSON envelope](cli-output.md) in automation.
 
-Installation copies every missing packaged file and skips existing paths, so a
-partial `.agents/` tree is repaired without overwriting customizations. To
-refresh packaged file paths deliberately, run `xlvba agents install --force`.
-Even in force mode, xlvbatools does not delete project-specific extra files.
-The JSON result lists `installed`, `skipped`, and `overwritten` paths.
+| Example request | Guide | What would make the result incomplete? |
+| --- | --- | --- |
+| Verify a wheel or initialize configuration | [Setup](../.agents/workflows/get-started.md) | Checking the checkout while a different interpreter runs the consumer |
+| Investigate a lint warning | [Source review](../.agents/workflows/source-review.md) | Checking one file for a project-wide symbol or refreshing a baseline to hide the warning |
+| Apply a local VBA fix | [VBA sync](../.agents/workflows/vba-edit.md) | Extracting over pending edits or ignoring a modified component after injection |
+| Verify a formula or screenshot | [Workbook](../.agents/workflows/workbook.md) | A saved file without a readback or a PNG with a failed capture |
+| Calculate and inspect unsaved cells | [Execution](../.agents/workflows/excel-workflow.md) | Opening a second session after discarding the calculation |
+| Diagnose a damaged workbook | [Diagnosis](../.agents/workflows/vba-debug.md) | Accepting the expected error despite a forced shutdown |
 
-After installation:
-
-1. Read `.agents/AGENTS.md` for the repository-wide contract.
-2. Follow `.agents/workflows/get-started.md` to verify the local installation
-   and configuration.
-3. Read `.agents/skills/xlvba-toolchain/SKILL.md` before Excel/VBA work.
-4. Select the relevant Python or VBA rule file.
-5. Follow `vba-edit.md` for changes or `vba-debug.md` for diagnosis.
-6. Use `excel-workflow.md` when related macro, modification, and inspection
-   steps should share one Excel lifecycle.
-7. Customize paths or project-specific acceptance commands and commit those
-   changes with the repository.
-
-## Standard edit-verify cycle
-
-```powershell
-xlvba snapshot create --desc "before change"
-xlvba extract --timeout 120
-# Edit files under vba_source/
-xlvba lint --source vba_source
-xlvba inject --dry-run --timeout 120
-xlvba inject --timeout 120
-xlvba diff --summary --timeout 120
-xlvba run OnCalculate --no-save --timeout 120
-```
-
-A passing macro is not the only acceptance condition. In JSON output, verify
-both the operation outcome and the owned-process cleanup:
-
-- `success` is true;
-- `error` is null;
-- `diagnostics.cleanup.still_running` is false;
-- `diagnostics.cleanup.worker_terminated` is false;
-- no unexpected `diagnostics.dialog_events` were captured.
-
-The executor may make one automatic retry only for a proven pre-Excel worker
-startup failure. If `attempt_count` is `2`, retain
-`diagnostics.attempts[*]` in logs; it records the phase, worker exit evidence,
-and retry reason. Do not add a downstream startup retry around `Project` or
-the CLI. Failures at `session_start` or later, including VBA/macro failures,
-are intentionally returned without replay.
-
-Restore the checkpoint if validation fails.
-
-## Python wrapper pattern
-
-```python
-from xlvbatools import Project
-
-project = Project.open(
-    "workbook/MyProject.xlsm",
-    source="workbook/vba_source",
-)
-
-lint_result = project.lint_source()
-issues = lint_result.require_success()
-
-run_result = project.run("OnCalculate", timeout=120, save=False)
-run_result.require_success()
-run_result.require_clean_shutdown()
-```
-
-PowerShell callers can provide the same common macro controls without a Python
-wrapper:
-
-```powershell
-xlvba run OnCalculate --named-range InputValue=42 --no-save --timeout 120
-```
-
-Repeat `--named-range NAME=VALUE` as needed. Valid JSON values are typed;
-other values remain strings. Add `--visible` only when the isolated owned Excel
-window is intentionally required.
-
-For pipelines whose steps depend on the same in-memory workbook state, use
-`Project.workflow()` or `xlvba workflow --file workflow.json`. The workflow
-owns one Excel process, stops after the first failed step, defaults to no-save,
-and is never replayed after `session_start`. See
-[One-session workflows](workflows.md).
-
-For unit tests, inject an `Executor` test double into `Project`. Do not mock
-or expose COM objects in downstream wrappers.
-
-## Workbook inspection
-
-```powershell
-xlvba dump --sheets "Input,Results" --data
-xlvba dump --sheets Input --screenshot --range B91:K99
-xlvba dump --sheets Input --screenshot --gridlines off
-```
-
-Only visible worksheets are rendered by default. Add
-`--include-hidden-sheets` only when Hidden or VeryHidden content is explicitly
-required.
-
-Screenshots default to `gridlines="native"`, preserving workbook appearance.
-Use `forced` for a full overlay, `off` for no gridlines, or `GridlineOptions`
-with `mode="custom"` for color, opacity, width, and style. Row/column headings
-are controlled separately by `include_headers` / `--no-headers`.
-
-```python
-inspection = project.inspect(
-    ["Input"],
-    cell_range="B91:K99",
-    include_data=True,
-    include_screenshots=True,
-)
-output = inspection.require_success()
-inspection.require_clean_shutdown()
-print(output.workbook_data)
-print(output.screenshots)
-```
-
-## Error handling
-
-| Evidence | Agent action |
-|:---|:---|
-| `compile_error` | Fix the reported module, line, and column; inject and rerun |
-| `runtime_error` | Use the captured VBA error number and description |
-| `msgbox` or `file_dialog` | Guard interactive VBA with `Application.UserControl` |
-| `named_range_setup` | Correct required inputs before invoking the macro again |
-| `timeout` | Inspect cleanup; never terminate unrelated Excel processes |
-| Trust Center failure | Ask the user to enable programmatic VBA project access |
-
-Use `xlvba debug` only when visible interactive debugging is deliberately
-requested. Ordinary automation remains isolated and headless.
-
-## Analysis behavior
-
-Source lint and live-workbook lint use the same whole-project symbol index.
-Public declarations in standard modules therefore resolve across modules.
-Live lint can additionally request Excel's compile test:
-
-```powershell
-xlvba lint --workbook workbook/MyProject.xlsm --timeout 240
-```
-
-Treat Excel compilation as the semantic authority. Do not suppress a reported
-cross-module symbol merely to make modes agree. Live lint invokes the real VBE
-whole-project Compile command against the requested workbook's verified
-VBProject; `Project.run()` is not a substitute for this check. Treat `CT001` as
-either compiler evidence or an explicitly unverifiable, fail-closed state.
-
-## Safety rules
-
-- Never run `taskkill /im EXCEL.EXE`.
-- Never select an existing desktop Excel instance for headless work.
-- Never parse or construct the private worker request/result files.
-- Never render hidden worksheets without explicit authorization.
-- Never commit workbook and extracted VBA states that fail `xlvba diff`.
-- Pin a released package version or an exact full Git revision downstream.
-
-## Installed agent layout
-
-```text
-.agents/
-├── AGENTS.md
-├── rules/
-│   ├── python-rules.md
-│   └── vba-rules.md
-├── skills/
-│   └── xlvba-toolchain/
-│       └── SKILL.md
-└── workflows/
-    ├── excel-workflow.md
-    ├── get-started.md
-    ├── vba-debug.md
-    └── vba-edit.md
-```
+For code changes, consult the [Python](../.agents/rules/python-rules.md)
+or [VBA](../.agents/rules/vba-rules.md) rules. Verify workbook behavior,
+Excel cleanup and worker exit independently. See
+[headless reliability](headless-reliability.md) for the ownership and
+retry boundaries.

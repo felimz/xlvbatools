@@ -1,79 +1,60 @@
 ---
 trigger: glob
 globs: "**/*.py, pyproject.toml"
-description: "Python API, packaging, versioning, isolation, and test rules for xlvbatools consumers."
+description: Build and test Python wrappers for xlvbatools using the public API and independent Excel and worker evidence.
 ---
 
-# Python Development Rules
+# Python wrappers
 
-## Public API
+Import names exported by `xlvbatools.__all__` from the package root. Use
+`Project.from_config()` for a checked project or `Project.open(path, source=...)`
+for explicit paths. Pass typed steps to `Project.workflow()` and use
+`project.snapshots()` for checkpoint records. Keep raw COM objects, private
+transport and implementation modules out of wrappers.
 
-- Build application wrappers around `Project` and `OperationResult`.
-- Use typed `MacroStep`, `ModifyStep`, and `InspectStep` values with
-  `Project.workflow()` when related operations need one live workbook state.
-- Do not add automatic worker-start retry around `Project`; the executor owns
-  the two-attempt ceiling and exposes its evidence in `diagnostics.attempts`.
-- Import supported names from `xlvbatools`; do not import application-facing
-  behavior from `core`, `vba`, `macro`, `workbook`, `analysis`, or `snapshot`.
-- Never pass COM proxies or worker transport dictionaries into application
-  code.
-- Use operation-specific outputs (`MacroOutput`, `ExtractionOutput`,
-  `InjectionOutput`, `ComponentDiff`, `ModificationOutput`, and
-  `WorkflowOutput`) instead of assuming `data` is a transport dictionary.
-- Use `SnapshotService` and immutable `SnapshotRecord` values; never import the
-  internal snapshot store.
-- Inject an `Executor` test double when a wrapper needs offline unit tests.
-- Use `require_success()` for operation success and
-  `require_clean_shutdown()` when an Excel lifecycle must end gracefully.
-- Treat CLI stdout as one JSON result envelope by default. Request `--text` or
-  `--table` only for explicit presentation needs.
-- Put command flags after the command they configure. Set `--workbook` or
-  `--source` explicitly when overriding configuration, and set a bounded
-  `--timeout` on Excel-backed operations.
-- Preview supported writes with `--dry-run`. Do not use `--no-backup` unless a
-  verified snapshot or equivalent rollback already exists.
-- In Python, import public types from `xlvbatools` and translate CLI flags to
-  the corresponding `Project` keyword arguments. For macros, repeat
-  `--named-range NAME=VALUE`, choose `--save` or `--no-save`, and add
-  `--visible` only when the isolated owned Excel window is required. The same
-  controls are available through `Project.run()`.
-- A workflow has one overall timeout, stops after its first failed step,
-  defaults to no-save, and is never replayed after `session_start`. Do not
-  describe it as a database transaction; use disposable workbook and external
-  input copies when rollback-like test behavior is required.
+## Preserve the original error
 
-## Packaging and versions
+For native operations, record both lifecycle checks before raising. This
+example expects a completed isolated session with no dialogs. It leaves the
+original operation error intact when Excel also failed to close.
 
-- Use the repository `.venv` for development commands.
-- Consumer projects should pin a released package version or an exact full Git
-  revision. Do not rely on whichever editable checkout happens to be active.
-- When developing xlvbatools itself, build wheels with normal PEP 517 isolation
-  and test them in a fresh consumer virtual environment outside the source
-  tree.
-- Treat package, serialized-result, worker-protocol, and workflow-schema
-  versions, plus the lint-baseline schema, as separate contracts; do not infer
-  one version from another.
-- Declare package data under `[tool.setuptools.package-data]`.
+```python
+import logging
 
-## Process safety and tests
+from xlvbatools import OperationResult
 
-- Never terminate Excel by image name or select an unrelated desktop Excel
-  instance. Only an operation-owned PID may be cleaned up.
-- Write generated files under `tmp_path` or an OS temporary directory.
-- Keep consumer-project tests separate from the xlvbatools library suite. A
-  consumer should test its wrapper against the public `Project` API and a
-  pinned release; it should not copy or invoke xlvbatools' internal tests.
-- In the xlvbatools source repository, plain `pytest` is the fast offline
-  suite. Every test has exactly one primary marker: `unit`, `integration`,
-  `excel`, `distribution`, or `external`. Live Excel tests use `excel`; long
-  repetition additionally uses `stress`. Downstream workbooks require an
-  explicit `--external-workbook` path and are never auto-discovered.
-- Use `scripts/test.py` for named live tiers in the xlvbatools source
-  repository. It captures pytest output through a seekable file so Excel
-  descendants cannot retain the agent terminal pipe.
-- Run the repository's configured Ruff and mypy gates before release. In this
-  xlvbatools repository, the exact release commands live in
-  `docs/release-validation.md`; consumer projects should use their own checked-
-  in quality configuration.
-- Run the complete suite before release and confirm no owned Excel or worker
-  process remains.
+
+def checked_native(result: OperationResult):
+    diagnostics = result.diagnostics
+    excel = diagnostics.cleanup
+    worker = diagnostics.worker_exit
+    excel_ok = excel is not None and excel.is_clean
+    worker_ok = worker is not None and worker.is_clean
+    logging.info(
+        "request=%s phase=%s success=%s excel_clean=%s worker_clean=%s dialogs=%d",
+        result.request_id, result.phase, result.success, excel_ok, worker_ok,
+        len(diagnostics.dialog_events),
+    )
+    output = result.require_success()
+    result.require_clean_shutdown()
+    if not worker_ok or diagnostics.dialog_events:
+        raise RuntimeError(f"Review worker exit or dialogs for {result.request_id}")
+    return output
+```
+
+Check the returned typed output against the actual requirement. For offline
+`project.lint_source()` inspect findings even on failure and use
+`require_success()` without demanding an Excel report. In JSON the derived
+`is_clean` properties are absent. See the [raw fields](../skills/xlvba-toolchain/SKILL.md).
+
+## Test the boundary
+
+- Inject an `Executor` double into `Project` to test request arguments, save
+  policy, partial results and exceptions. Include a successful operation with
+  forced Excel termination and a clean Excel report with an unreaped worker.
+- Use a disposable workbook for native checks. Only an operation-owned PID
+  may be cleaned up, by xlvbatools itself. A thread timeout cannot stop COM.
+- Keep fixtures and logs in temporary storage. A consumer tests its own
+  wrapper against its pinned package. Keep library qualification separate.
+- When invoking the CLI, pass arguments as a list. Retain stdout on nonzero
+  exits and parse its JSON separately from stderr. Do not add a retry loop.

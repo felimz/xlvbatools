@@ -1,7 +1,9 @@
 """Contract tests for documentation and generated agent guidance."""
 
+import json
 from pathlib import Path
 import re
+import shlex
 
 import pytest
 
@@ -10,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _documentation_files() -> tuple[Path, ...]:
-    top_level = (ROOT / "README.md", ROOT / "CONTRIBUTING.md")
+    top_level = (ROOT / "README.md", ROOT / "CONTRIBUTING.md", ROOT / "AGENTS.md")
     trees = (
         ROOT / "docs",
         ROOT / ".agents",
@@ -43,6 +45,60 @@ def test_active_agent_guidance_matches_packaged_templates():
         packaged = (packaged_root / relative).read_bytes()
         assert active == packaged, relative
     assert not (ROOT / "templates/agents").exists()
+
+
+@pytest.mark.unit
+def test_project_entry_points_share_instructions_and_skill_reaches_all_guides():
+    for name in ("CLAUDE.md", "GEMINI.md"):
+        directive = (ROOT / name).read_text(encoding="utf-8").strip()
+        assert directive.startswith("@")
+        assert (ROOT / directive[1:]).resolve() == ROOT / "AGENTS.md"
+
+    bundle = ROOT / ".agents"
+    skill = bundle / "skills/xlvba-toolchain/SKILL.md"
+    links = re.findall(r"\]\(([^)]+)\)", skill.read_text(encoding="utf-8"))
+    assert {(skill.parent / link).resolve() for link in links} == {
+        bundle / "AGENTS.md", *bundle.glob("rules/*.md"), *bundle.glob("workflows/*.md")
+    }
+
+
+@pytest.mark.unit
+def test_agent_command_examples_parse_and_bound_excel_execution():
+    from xlvbatools.cli.parser import build_parser
+
+    parser = build_parser()
+    commands = set()
+    for guide in (ROOT / ".agents/workflows").glob("*.md"):
+        text = guide.read_text(encoding="utf-8")
+        for block in re.findall(r"```powershell\n(.*?)```", text, re.DOTALL):
+            for line in block.splitlines():
+                if not line.startswith("xlvba "):
+                    continue
+                argv = shlex.split(line)[1:]
+                args = parser.parse_args(argv)
+                commands.add(args.command)
+                if hasattr(args, "timeout") and not (
+                    args.command == "lint" and args.source and not args.workbook
+                ):
+                    assert "--timeout" in argv and args.timeout > 0, line
+                if args.command in {"run", "workflow"}:
+                    assert "--no-save" in argv and not args.save, line
+    assert {"lint", "dump", "modify", "run", "workflow"} <= commands
+
+
+@pytest.mark.unit
+def test_agent_workflow_request_validates_and_reads_back_in_the_same_session():
+    from xlvbatools import WORKFLOW_SCHEMA_VERSION, InspectStep, MacroStep, ModifyStep
+    from xlvbatools.workflow import _steps_from_payload
+
+    guide = (ROOT / ".agents/workflows/excel-workflow.md").read_text(encoding="utf-8")
+    request = json.loads(guide.split("```json\n", 1)[1].split("```", 1)[0])
+    assert request["workflow_schema_version"] == WORKFLOW_SCHEMA_VERSION
+    inputs, calculate, results = _steps_from_payload(request["steps"])
+    assert isinstance(inputs, ModifyStep)
+    assert isinstance(calculate, MacroStep)
+    assert isinstance(results, InspectStep)
+    assert results.include_data and results.cell_range and not results.include_screenshots
 
 
 @pytest.mark.unit

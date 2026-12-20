@@ -128,20 +128,24 @@ are private worker backends and should not be used by application wrappers.
 
 ## CLI
 
+Choose individual commands for the task. Before syncing an existing project,
+[compare both copies](.agents/workflows/vba-edit.md) and keep a checkpoint.
+Run macros only on trusted workbooks. Review lint findings before updating
+a baseline.
+
 ```powershell
 xlvba init --workbook workbook/Model.xlsm --agents
-xlvba extract --timeout 120
+xlvba extract --list --timeout 120
+xlvba snapshot create --desc "before change"
 xlvba inject --dry-run --timeout 120
-xlvba inject --timeout 120
 xlvba diff --comparison vba --summary --timeout 120
 xlvba lint --source vba_source --severity ERROR --severity WARNING
-xlvba lint --source vba_source --write-baseline .xlvba/lint-baseline.json
+xlvba lint --source vba_source --baseline .xlvba/lint-baseline.json --new-only
 xlvba run OnCalculate --named-range InputValue=42 --no-save --timeout 120
 xlvba workflow --file workflow.json --no-save --timeout 240
 xlvba dump --sheets Input --screenshot --range B91:K99 --timeout 90
 xlvba dump --sheets Input --data --rich-text --range A1:K100 --timeout 90
 xlvba modify --sheet Input --cell C33 --value 42 --timeout 120
-xlvba snapshot create --desc "before change"
 xlvba search "FileCount"
 xlvba fmt --dry-run
 xlvba graph
@@ -162,9 +166,10 @@ Install the packaged agent guidance into an existing repository with
 the configuration and installs the guidance together. The exact destination is
 `.agents/` (plural). Installation is incremental: missing packaged files are
 copied, existing files and project-specific extras are preserved, and only an
-explicit `xlvba agents install --force` overwrites packaged file paths. Start
-with `.agents/AGENTS.md`, then follow the referenced skill, rules, and workflow
-for the task. Commit project-specific customizations with the repository.
+explicit `xlvba agents install --force` overwrites packaged file paths.
+Run `xlvba agents` to find the guide for a specific task. See
+[agent integration](docs/agent-integration.md) for project discovery,
+updating customized guidance and checking the installation without Excel.
 
 All Excel-backed CLI commands use the same `Project` and executor as the Python
 API. Every non-interactive command emits one complete `OperationResult` JSON

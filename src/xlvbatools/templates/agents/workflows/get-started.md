@@ -1,93 +1,67 @@
 ---
-description: Install, configure, discover, and invoke xlvbatools safely from PowerShell or Python.
+description: Verify the project environment, workbook target and installed agent guidance without launching Excel.
 ---
 
-# xlvbatools Get Started Workflow
+# Establish the target once
 
-1. Create or use the consumer repository's `.venv`, then install an exact
-   approved release or full reviewed Git revision:
+Work from the project root. Examples use PowerShell, a local virtual
+environment and sample paths. Substitute actual paths before running them.
+Use the project's lock file or approved exact wheel URL and SHA-256.
+For a source dependency pin a reviewed full commit. Do not replace a
+working environment just to install guidance.
 
-   ```powershell
-   py -3.12 -m venv .venv
-   & .\.venv\Scripts\python.exe -m pip install "xlvbatools==X.Y.Z"
-   $xlvba = ".\.venv\Scripts\xlvba.exe"
-   & $xlvba version --text
-   ```
+```powershell
+$xlvba = ".\.venv\Scripts\xlvba.exe"
+& $xlvba version
+& $xlvba help lint
+```
 
-2. Initialize configuration and install packaged guidance when needed:
+Check `python_executable`, `package_path`, `version`, `distribution_version`
+and `version_mismatch` in `data`. Resolve discrepancies before certifying
+a release. Record the result, worker, workflow and lint baseline versions
+independently when debugging incompatibility.
 
-   ```powershell
-   & $xlvba init --workbook "workbook/Model.xlsm" --agents --text
-   ```
+## Choose one setup path
 
-   Installing `.agents/` alone does not install xlvbatools or create
-   `xlvbatools.toml`. Existing guidance is preserved unless `--force` is
-   explicitly requested.
+| Existing state | Action |
+| --- | --- |
+| No package | Use the project interpreter to install the approved dependency. Verify `version` again. |
+| New project | `xlvba init --workbook workbook/Model.xlsm --agents` creates config and guidance. Check paths in `xlvbatools.toml`. |
+| Configured project | `xlvba agents install` copies missing guidance. Review `skipped` for local variants. |
+| Customized templates | Stage the new files with `xlvba agents install --destination PATH` in an empty temporary directory. Compare and merge deliberately. `--force` overwrites matching files. |
 
-3. Discover commands before constructing them:
+The default destination is `.agents/`. Installation leaves root instruction
+files alone. For clients that load only root instructions, add a pointer in
+the project's existing instructions to `.agents/AGENTS.md` for Excel/VBA work.
+Keep the entire bundle together so the skill can resolve its links.
 
-   ```powershell
-   & $xlvba help
-   & $xlvba help dump
-   & $xlvba dump --help
-   ```
+## Verify without Excel
 
-   The first two commands return JSON for agents. `--help` is presentation
-   help. Put flags after the command they configure.
+Default stdout is one JSON result envelope. Keep the process exit code
+alongside it. Use `xlvba help` for the catalog and `xlvba COMMAND --help` for
+terminal usage. In other guides `xlvba` means the same project-local command.
 
-4. Use explicit flags for scope and safety:
+```powershell
+$raw = & $xlvba lint --source workbook/vba_source
+$exitCode = $LASTEXITCODE
+$result = $raw | ConvertFrom-Json
+$result.operation, $result.success, $exitCode
+```
 
-   ```powershell
-   & $xlvba lint --source "workbook/vba_source"
-   & $xlvba lint --source "workbook/vba_source" `
-     --write-baseline ".xlvba/lint-baseline.json"
-   & $xlvba diff --comparison vba --summary --timeout 120
-   & $xlvba inject --source "workbook/vba_source" --dry-run --timeout 120
-   & $xlvba dump --sheets "Input" --screenshot --range "A1:K100" --timeout 90
-   & $xlvba dump --sheets "Input" --data --rich-text --range "A1:K100" --timeout 90
-   & $xlvba run "OnCalculate" --workbook "workbook/Model.xlsm" `
-     --named-range "InputValue=42" --no-save --timeout 120
-   & $xlvba workflow --workbook "workbook/Model.xlsm" `
-     --file "workflow.json" --no-save --timeout 240
-   ```
+Use an existing export. If there is none, follow [VBA sync](vba-edit.md)
+before source lint. A wrapper can use the same configuration.
 
-   Default stdout is one JSON result envelope. Use `--text` or `--table` only
-   for requested presentation output. Never add `--include-hidden-sheets` or
-   `--no-backup` without an explicit need and appropriate rollback.
+```python
+from xlvbatools import Project
 
-5. In Python, import only from the public package root and verify both outcome
-   and Excel cleanup:
+project = Project.from_config()
+result = project.lint_source()
+issues = result.require_success()
+```
 
-   ```python
-   from xlvbatools import Project
+## Choose the next action
 
-   project = Project.from_config()
-   result = project.run("OnCalculate", timeout=120, save=False)
-   macro = result.require_success()
-   result.require_clean_shutdown()
-   print(macro.run_id)
-   ```
-
-   Use `Project.open(workbook, source=...)` for explicit paths. CLI callers can
-   repeat `--named-range NAME=VALUE`, choose `--save` or `--no-save`, and add
-   `--visible` when the isolated owned Excel window is intentionally required.
-   Python callers use the corresponding `Project.run()` arguments.
-   Use repeatable `--severity`/`--rule` lint filters and
-   `--baseline <path> --new-only` for a reviewed regression gate. The default
-   VBA diff ignores only identifier/keyword case and insignificant token
-   spacing; strings and comments remain exact.
-
-   When related retrieval, range-write, calculation, and inspection steps need
-   the same live workbook state, use typed `Project.workflow()` steps or a
-   versioned `xlvba workflow --file workflow.json` request. Workflows default
-   to no-save, have one overall timeout, stop after the first failed step, and
-   are never replayed after `session_start`. Follow `excel-workflow.md` for a
-   copy-ready request.
-
-   Worker-start retry is executor-owned and automatic only before Excel
-   ownership. Keep `attempt_count` and `diagnostics.attempts` in logs when a
-   second attempt occurs; do not wrap the call in another startup retry.
-
-6. Continue with `vba-edit.md` for changes, `vba-debug.md` for failures, and
-   `.agents/skills/xlvba-toolchain/SKILL.md` for the complete operating
-   contract.
+For a planned injection use `xlvba inject --dry-run --timeout 120` after
+checking direction and scope. For an authorized macro test use explicit
+inputs such as `--named-range InputValue=42` and `--no-save`. See
+[execution](excel-workflow.md) for examples and save behavior.

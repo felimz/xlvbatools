@@ -93,6 +93,9 @@ The CLI emits one machine-readable JSON envelope by default. That is the
 recommended output for automation and agents. Add `--text` for concise prose
 or `--table` for aligned rows only when a person is consuming stdout.
 
+Pick individual examples below. Check the workbook and source paths before
+using native commands. Only run trusted workbook code. `modify` saves edits.
+
 ```powershell
 # Source-only checks do not launch Excel.
 & $xlvba lint --source "workbook/vba_source"
@@ -101,9 +104,8 @@ or `--table` for aligned rows only when a person is consuming stdout.
 & $xlvba graph --source "workbook/vba_source" --graph-format mermaid --text
 
 # Excel-backed operations should carry an explicit, bounded timeout.
-& $xlvba extract --output "workbook/vba_source" --timeout 120
+& $xlvba extract --list --timeout 120
 & $xlvba inject --source "workbook/vba_source" --dry-run --timeout 120
-& $xlvba inject --source "workbook/vba_source" --timeout 120
 & $xlvba diff --source "workbook/vba_source" `
   --comparison vba --summary --timeout 120
 & $xlvba lint --workbook "workbook/Model.xlsm" --timeout 240
@@ -190,15 +192,20 @@ Capture stdout before converting it because a failed command still emits a
 structured result and returns a nonzero exit code:
 
 ```powershell
-$json = & $xlvba run "OnCalculate" --timeout 120
+$json = & $xlvba run "OnCalculate" --no-save --timeout 120
 $exitCode = $LASTEXITCODE
 $result = $json | ConvertFrom-Json
 
-if ($exitCode -ne 0 -or -not $result.success) {
-    throw $result.error.message
-}
-if ($result.diagnostics.cleanup.still_running) {
-    throw "xlvbatools reported an owned Excel process still running"
+$excel = $result.diagnostics.cleanup
+$worker = $result.diagnostics.worker_exit
+$excelOk = $excel.pid -and $excel.quit_requested -and $excel.exited_gracefully -and
+    !$excel.force_terminated -and !$excel.worker_terminated -and !$excel.still_running -and
+    !$excel.workbook_close_error -and !$excel.workbook_save_error
+$workerOk = $worker.pid -and $worker.exited -and $worker.reaped -and
+    !$worker.force_terminated -and !$worker.still_running
+if ($exitCode -ne 0 -or !$result.success -or !$excelOk -or !$workerOk -or
+    $result.diagnostics.dialog_events.Count) {
+    throw "Request $($result.request_id) Excel=$excelOk worker=$workerOk $($result.error.message)"
 }
 ```
 
@@ -217,12 +224,13 @@ source_lint = project.lint_source()
 issues = source_lint.require_success()
 print(f"Source issues: {len(issues)}")
 
-project.lint_source(write_baseline=".xlvba/lint-baseline.json")
+# Compare with an existing, reviewed baseline.
 new_lint = project.lint_source(
     severities=("ERROR", "WARNING"),
     baseline=".xlvba/lint-baseline.json",
     new_only=True,
 )
+new_issues = new_lint.require_success()
 
 macro_result = project.run("OnCalculate", timeout=120, save=False)
 macro = macro_result.require_success()
@@ -261,6 +269,7 @@ print(inspection.screenshots)
 diff_result = project.diff(comparison="vba", timeout=120)
 for component in diff_result.require_success():
     print(component.name, component.status, component.equivalence)
+diff_result.require_clean_shutdown()
 
 change_result = project.modify(
     sheet="Input",
@@ -285,6 +294,8 @@ native Excel bitmap before adding headers or gridlines; treat
 `error.code == "render_content_mismatch"` as a failed visual artifact and
 retain its per-attempt metrics for diagnosis.
 
+For unattended qualification use the [wrapper checks](../.agents/rules/python-rules.md)
+to record Excel and worker status even when the operation fails.
 Every operation method above returns an `OperationResult`. Call
 `require_success()` to obtain its typed data or raise `OperationFailedError`.
 After an Excel-backed method, also call `require_clean_shutdown()` to verify
@@ -367,15 +378,10 @@ directly to the same supported `Project.run()` arguments.
 
 ## Safe edit and verify cycle
 
-```powershell
-& $xlvba snapshot create --desc "before change"
-& $xlvba extract --timeout 120
-& $xlvba lint --source "workbook/vba_source"
-& $xlvba inject --dry-run --timeout 120
-& $xlvba inject --timeout 120
-& $xlvba diff --summary --timeout 120
-& $xlvba run "OnCalculate" --no-save --timeout 120
-```
+Follow the [VBA sync procedure](../.agents/workflows/vba-edit.md). Compare
+the current copies before choosing an export or injection. Keep the checkpoint
+ID, review a dry run and verify the saved component statuses. Run a macro
+only when the task calls for executing trusted code.
 
 Never terminate Excel by image name. xlvbatools cleans up only the worker and
 Excel PID owned by the current operation. For deeper guidance, see

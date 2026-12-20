@@ -1,46 +1,36 @@
 ---
 trigger: model_decision
-description: "VBA coding, headless execution, COM safety, and encoding rules."
+description: Edit exported VBA modules, document classes and forms for predictable headless Excel execution.
 ---
 
-# VBA Development Rules
+# VBA changes that survive a round trip
 
-## VBA code
+## Keep the workbook contract
 
-1. Put procedure-level `Dim` statements before executable statements.
-2. Use explicit types; avoid implicit `Variant` declarations.
-3. Do not use an unguarded `MsgBox` or `FileDialog` in headless paths.
-4. Guard interactive behavior with `Application.UserControl`.
-5. Use structured error handlers and re-raise failures; do not hide them with
-   unbounded `On Error Resume Next`.
-6. Prefer explicit workbook, worksheet, range, and object references over
-   `ActiveSheet`, `Selection`, or `.Select`.
+- Trace callers, workbook events, assigned buttons and named callbacks before
+  changing visibility, signatures or module names. A reference can live
+  outside the exported source. Preserve public entry points unless the task
+  includes their consumers.
+- Retain module attributes, document code names and the export manifest.
+  Keep UserForm `.frm` and binary `.frx` together. Edit document modules in
+  place. Leave conversion between UTF-8 source and the VBE ANSI code page to
+  xlvbatools. Check representability of new literals and comments.
+- Use `Option Explicit`. Declare each variable's type before executable code.
+  Qualify ranges and both ends of a `Cells` expression with the intended
+  worksheet. Use `ThisWorkbook` only when the code host owns the data.
 
-## Automation safety
+## Make unattended behavior observable
 
-1. Use the `xlvba` CLI or `xlvbatools.Project`; raw COM sessions are private.
-2. Never run `taskkill /im EXCEL.EXE` or otherwise terminate Excel globally.
-3. Inspect `diagnostics.dialog_events` when an operation fails.
-4. Require both operation success and clean owned-process shutdown.
-5. Let the isolated worker enforce deadlines; do not wrap a blocking COM call
-   in a Python thread.
+- Pass inputs explicitly. Guard prompts and file pickers with an explicit
+  interactive path, using `Application.UserControl` where appropriate.
+  Raise a descriptive error for missing required input in unattended runs.
+- Save the previous application state before changing calculation, events
+  or screen updates. Restore it on success and failure. Capture `Err.Number`,
+  `Err.Source` and `Err.Description` before cleanup and re-raise the original
+  failure. Limit `On Error Resume Next` to one expected operation, check
+  `Err` immediately and reinstate the handler.
+- Keep startup events suppressed during source operations. Never run `taskkill /im EXCEL.EXE` or attach to a user's open workbook.
 
-## Edit and verify
-
-1. `xlvba snapshot create --desc "before change"`
-2. `xlvba extract`
-3. Edit files under `vba_source/`.
-4. `xlvba lint`
-5. `xlvba inject`
-6. `xlvba diff --comparison vba` and confirm no unintended differences. Use
-   raw text comparison only when casing and layout are intentionally reviewed.
-7. `xlvba run <MacroName>` and inspect the default JSON result envelope.
-8. Restore the snapshot if verification fails.
-
-## Encoding
-
-- VBE standard and class modules use the system ANSI code page.
-- Keep VBA source, comments, and string literals representable in that code
-  page; prefer ASCII when portability is required.
-- Let xlvbatools perform UTF-8/source-to-VBE conversion during extraction and
-  injection.
+Verify the changed behavior and a meaningful failure case using the
+[edit procedure](../workflows/vba-edit.md). If only source review was
+requested, stop at [offline analysis](../workflows/source-review.md).

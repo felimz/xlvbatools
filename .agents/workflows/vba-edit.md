@@ -1,58 +1,47 @@
 ---
-description: Safely modify, lint, inject, diff, and verify VBA through xlvbatools v1.
+description: Reconcile an exported VBA tree with its workbook, preview an injection and verify the saved project.
 ---
 
-# xlvbatools VBA Edit Workflow
+# Decide which copy should change
 
-1. Create a checkpoint:
+Resolve `xlvbatools.toml` and inspect existing source edits, untracked files
+and workbook changes. The examples assume the configured workbook and
+`vba_source` directory. Use the same targets throughout, including snapshots.
 
-   ```powershell
-   xlvba snapshot create --desc "before: <change>"
-   ```
+| Starting state | Safe next step |
+| --- | --- |
+| Source alone is in scope | [Review the export](source-review.md) and leave the workbook untouched. |
+| No export | Use `xlvba extract --list --timeout 120` to check identity if needed. Extract to a new directory with `xlvba extract --output vba_source --timeout 120`. |
+| Both copies exist | Run `xlvba diff --comparison vba --timeout 120`. Inspect component statuses and establish the direction of each change before writing. |
+| Workbook changes must be retained | Extract into a separate empty directory. Compare and merge only intended changes, including form assets and manifest entries. |
+| Both changed and intent is ambiguous | Preserve both, report overlapping components and resolve their ownership before overwriting either. |
 
-2. Extract the current workbook project:
+Before replacing files or writing the workbook, create a checkpoint with
+`xlvba snapshot create --desc "before VBA sync"`. Record `data.snapshot_id`
+and verify its workbook and source coverage with `xlvba snapshot info ID`.
+Protect untracked or excluded content separately.
 
-   ```powershell
-   xlvba extract --timeout 120
-   ```
+## Apply a reviewed source change
 
-3. Edit files under `vba_source/`:
+1. Follow the [VBA rules](../rules/vba-rules.md). Run the full
+   [source review](source-review.md) on the final tree. Resolve errors.
+2. Run `xlvba inject --source vba_source --dry-run --timeout 120`. Inspect
+   `data.changes`. Stop for missing manifest components, errors or unrelated
+   changes. Reconcile the manifest with the export instead of deleting it.
+3. If the target and preview still match the request, apply
+   `xlvba inject --source vba_source --timeout 120` with backups enabled.
+   For a single component, review the full preview first. `--component` and
+   `--dry-run` cannot be combined.
+4. Reopen through `xlvba diff --comparison vba --timeout 120`. Require each
+   synchronized component to be `identical` or `equivalent` and account for
+   every other difference against the initial comparison. Choose
+   `--comparison text` for exact case and layout. Check binary form behavior
+   separately when affected.
+5. Use live lint for compiler evidence and an [authorized behavior test](excel-workflow.md)
+   when needed. Report which checks passed and what remains unverified.
 
-   - standard modules: `modules/*.bas`;
-   - class modules: `classes/*.cls`;
-   - document modules: `sheets/*.cls`;
-   - forms: `forms/*.frm` and associated binary assets.
-
-4. Lint source and resolve every ERROR:
-
-   ```powershell
-   xlvba lint --source vba_source
-   ```
-
-5. Inject and confirm round-trip equality:
-
-   ```powershell
-   xlvba inject --dry-run --timeout 120
-   xlvba inject --timeout 120
-   xlvba diff --comparison vba --summary --timeout 120
-   ```
-
-6. Run the relevant macro and inspect both the outcome and cleanup:
-
-   ```powershell
-   xlvba run <MacroName> --no-save --timeout 120
-   ```
-
-7. Commit the workbook and matching source together if verification passes.
-   Otherwise restore the checkpoint with `xlvba snapshot restore latest`.
-
-Document modules are updated in place because the VBE cannot remove and
-re-import them. Use `--no-backup` only when a verified snapshot already
-exists. Extract, lint, inject, and diff suppress workbook startup code and keep
-the VBE hidden; do not bypass that safety when repairing broken startup VBA.
-Never use global Excel termination to recover a failed run.
-
-For a reviewed legacy finding set, create a versioned baseline with
-`--write-baseline <path>` and gate later changes with
-`--baseline <path> --new-only`. Baselines do not excuse new ERROR findings and
-cannot suppress worker, Excel, timeout, or cleanup failures.
+If a write fails or times out, preserve evidence and [diagnose](vba-debug.md)
+first. Verify current state and any intervening work. For an intended rollback
+check `xlvba snapshot diff ID`, restore the recorded ID with the default safety
+snapshot and recheck the original state. A checksum failure or missing
+archive blocks that restore. Never guess the checkpoint from recency.
