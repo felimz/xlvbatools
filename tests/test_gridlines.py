@@ -154,6 +154,42 @@ def test_grid_overlay_preserves_existing_border_pixels():
     assert image.getpixel((49, 10)) == (224, 224, 224)
 
 
+def test_native_grid_calibration_repaints_stale_fill_before_measuring():
+    from xlvbatools.workbook import _native_capture as capture
+
+    stale = Image.new("RGB", (640, 480), "white")
+    ImageDraw.Draw(stale).rectangle((0, 95, 170, 239), fill=(40, 80, 120))
+    with pytest.raises(capture.NativeCaptureError):
+        capture._grid_style(stale, 0, 0)
+    reference = Image.new("RGB", stale.size, "white")
+    pen = ImageDraw.Draw(reference)
+    gray = (224, 224, 224)
+    for edge in range(47, 350, 48):
+        pen.line((0, edge, 639, edge), fill=gray)
+        pen.line((edge, 0, edge, 479), fill=gray)
+    with (
+        patch.object(capture, "_window_pixels", side_effect=[stale, reference]),
+        patch.object(capture, "_paint") as paint,
+    ):
+        assert capture._reference_grid_style(123, 0, 0) == (gray, 1)
+        paint.assert_called_once_with(123)
+
+
+def test_native_grid_calibration_rejects_persistently_stale_frames():
+    from xlvbatools.workbook import _native_capture as capture
+
+    def blank(_):
+        return Image.new("RGB", (640, 480), "white")
+
+    with (
+        patch.object(capture, "_window_pixels", side_effect=blank) as sample,
+        patch.object(capture, "_paint"),
+        pytest.raises(capture.NativeCaptureError),
+    ):
+        capture._reference_grid_style(123, 0, 0)
+    assert sample.call_count == 3
+
+
 def test_native_heading_anchor_excludes_activation_border_but_requires_exact_interior():
     from xlvbatools.workbook._native_capture import _heading_origin, NativeCaptureError
 

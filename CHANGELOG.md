@@ -8,6 +8,12 @@ All notable changes are documented here. This project follows
 
 ## [1.6.0] - 2026-12-21
 
+### Fixed
+
+- Native worksheet capture now checks the reference grid on both axes.
+  When Excel still shows a fill from the previous sheet, the capture worker
+  requests up to two repaints before reporting a calibration failure.
+
 ### Changed
 
 - Packaged agent guidance now uses self-contained skills for setup, source

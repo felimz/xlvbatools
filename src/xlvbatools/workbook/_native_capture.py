@@ -214,7 +214,11 @@ def _grid_style(pixels, left, top):
         [pixels.getpixel((x, top + 2)) for x in range(left, pixels.width - 128)],
         [pixels.getpixel((left + 2, y)) for y in range(top, pixels.height - 128)],
     ]
-    counts = Counter(color for ruler in rulers for color in ruler if color != background)
+    # A stale source frame can contain a solid fill along just one ruler.
+    # The blank reference must show the same grid color on both axes.
+    horizontal, vertical = (Counter(ruler) for ruler in rulers)
+    counts = horizontal & vertical
+    counts.pop(background, None)
     if not counts:
         raise NativeCaptureError("Excel's automatic grid style could not be sampled")
     color = counts.most_common(1)[0][0]
@@ -228,6 +232,19 @@ def _grid_style(pixels, left, top):
                 strokes.append(run)
                 run = 0
     return color, min(strokes)
+
+
+def _reference_grid_style(canvas, left, top):
+    """Give Excel a bounded repaint if PrintWindow still shows the previous sheet."""
+    for attempt in range(3):
+        if attempt:
+            _paint(canvas)
+        with _window_pixels(canvas) as pixels:
+            try:
+                return _grid_style(pixels, left, top)
+            except NativeCaptureError:
+                if attempt == 2:
+                    raise
 
 
 def _heading_origin(pixels, signature, maximum_width):
@@ -462,8 +479,7 @@ def capture_native_sheet(excel, book, sheet, target, *, preserve_borders=True) -
                 excel, reference, 1, 1, (20, 20), viewport,
             )
             try:
-                with _window_pixels(ref_canvas) as style_pixels:
-                    native_color, grid_width = _grid_style(style_pixels, left, top)
+                native_color, grid_width = _reference_grid_style(ref_canvas, left, top)
                 grid_color = "#%02X%02X%02X" % native_color
             finally:
                 gc.collect()
