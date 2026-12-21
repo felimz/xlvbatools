@@ -11,7 +11,7 @@ caller.
 ## Install
 
 ```powershell
-python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.5.9/xlvbatools-1.5.9-py3-none-any.whl
+python -m pip install https://github.com/felimz/xlvbatools/releases/download/v1.6.0/xlvbatools-1.6.0-py3-none-any.whl
 ```
 
 Python 3.11 through 3.15 are supported. On Windows, use
@@ -19,43 +19,11 @@ Python 3.11 through 3.15 are supported. On Windows, use
 operations require desktop Excel on Windows. Source linting and source-code
 utilities do not require Excel.
 
-Version 1.5.9 upgrades rejected-open and short-lived startup settling to
-burst-aware continuous-quiet + thread-count stability monitoring (requiring
-1.5s of continuous quiet after any detected Office startup burst instead of a
-single 250ms sample, while preserving 0.0s overhead on normal workflows), and
-extends shutdown diagnostics with full burst-tail sample histories, explicit
-process vs. post-dispatch timing origins, Office module versions, mid-wait vs.
-pre-terminate thread-ID and stack deltas, and diagnostic thread-perturbation
-checks.
-Version 1.5.8 settles rejected-open and ultra-short Excel sessions past
-Office's deferred post-startup background initialization bursts before calling
-`Application.Quit` (measured from `DispatchEx` completion with zero overhead on
-normal workflows), fixes spurious `Calculation` `#N/A` (`-2146826246`) readings
-when zero workbooks are open, and adds phase timing, `ShutdownGate` hold-time,
-and mid-wait vs. pre-terminate process snapshot delta diagnostics.
-Version 1.5.7 coordinates concurrent `Application.Quit` teardown across parallel
-workers in the same Windows logon session to eliminate shared Office telemetry
-shutdown contention (`MsoAria.dll`), hardens worker temp-directory cleanup
-against transient file locks, and adds failure-triggered (and opt-in
-`XLVBA_SHUTDOWN_DIAGNOSTICS=1`) PID-scoped shutdown diagnostics with zero COM
-proxy retention.
-Version 1.5.6 fixes parallel Excel shutdown forced terminations by opening
-non-saving macro/workflow sessions read-only with `Notify=False`, retrying
-transient `RPC_E_CALL_REJECTED` responses during teardown, restoring immediate
-post-open settling, and catching Excel SDM/`NUIDialog` modals in the PID-scoped
-watchdog.
-Version 1.5.5 fixed a false unused-procedure warning (`DC003`) when a
-declaration and a call share a VBA line, as in `Dim x As Long: x = GetCount()`.
-Version 1.5.4 fixes VBA extract/inject, watchdog dialog capture, hidden-sheet
-inspection, static analysis, snapshot archive safety, and CLI/config edge cases,
-adds event-driven shutdown and worker waits, expands `mypy` to the full package,
-and introduces parallel live Excel lanes and `scripts/qualify.py`.
-Version 1.5.1 improved Excel shutdown after a failed workbook open and
-reported how long Excel takes to exit after the worker calls Quit. Version
-1.5.0 added binary UserForm transfer and exposed supported VBA Function
-values in `result.data.details["return_value"]`.
-Projects with a lint baseline should review findings after upgrading because
-several rule messages and severities have changed.
+Version 1.6.0 packages agent guidance as self-contained skills. Run
+`xlvba agents` to discover the guides for your task. For an existing project,
+[compare the new bundle](docs/agent-integration.md) with your local guidance
+before merging changes. See the [changelog](CHANGELOG.md) for previous
+releases and compatibility notes.
 
 For a complete copy-ready setup in PowerShell and Python, including common
 flags and result handling, start with [Get started](docs/get-started.md).

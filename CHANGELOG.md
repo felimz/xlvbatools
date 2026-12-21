@@ -6,6 +6,27 @@ All notable changes are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-21
+
+### Changed
+
+- Packaged agent guidance now uses self-contained skills for setup, source
+  review, VBA synchronization, workbook inspection, Excel workflows and
+  troubleshooting. Python and VBA conventions live in the toolchain skill.
+- `xlvba agents` keeps the existing task keys and their `_skill` aliases.
+  Both point to the same procedures. The Python API, result schema, workflow
+  schema, lint baseline and worker protocol are unchanged.
+- `xlvba init --agents` and `xlvba agents install` validate the declared
+  bundle before copying files. They ignore stale build extras and reject
+  redirected files and legacy rules or workflows destinations.
+
+### Upgrading
+
+Installing the wheel leaves project guidance in place. Stage the new bundle
+in an empty directory, merge local customizations and check the paths from
+`xlvba agents` before retiring old workflows. See the
+[migration guide](docs/agent-integration.md).
+
 ## [1.5.9] - 2026-12-08
 
 ### Fixed
