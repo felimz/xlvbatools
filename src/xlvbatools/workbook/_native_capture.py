@@ -161,10 +161,14 @@ def _paint(hwnd):
     import win32gui
     from xlvbatools.core.session import ExcelSession
 
-    win32gui.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004 | 0x0080 | 0x0100)
+    flags = 0x0001 | 0x0004 | 0x0080 | 0x0100
+    win32gui.RedrawWindow(hwnd, None, None, flags)
     win32gui.UpdateWindow(hwnd)
     ExcelSession._pump_shutdown_messages()
-    time.sleep(0.06)
+    # Office can finish the zoom/scroll layout after the initial WM_PAINT.
+    time.sleep(0.18)
+    ExcelSession._pump_shutdown_messages()
+    win32gui.RedrawWindow(hwnd, None, None, flags)
 
 
 def _grid_origin(window, origin, size):
@@ -272,12 +276,32 @@ def _source_heading_origin(pixels, original, reference, maximum_width):
         return _heading_origin(pixels, reference, maximum_width)
 
 
+@contextmanager
+def _without_animations(excel):
+    """Keep PrintWindow from sampling a transition in the owned instance."""
+    try:
+        enabled = getattr(excel, "EnableAnimations", None)
+        if enabled:
+            excel.EnableAnimations = False
+        try:
+            yield
+        finally:
+            if enabled:
+                excel.EnableAnimations = enabled
+    finally:
+        excel = None
+
+
 def _refresh_view(excel, window, row, column):
     """Commit the scroll on the intended window before reading its canvas."""
     window.Activate()
     excel.ScreenUpdating = False
     try:
+        # Invalidate the heading layout even when Excel already reports the
+        # requested scroll position. The caller restores the original view.
+        window.DisplayHeadings = False
         window.ScrollRow, window.ScrollColumn = row, column
+        window.DisplayHeadings = True
     finally:
         excel.ScreenUpdating = True
 
@@ -422,7 +446,7 @@ def capture_native_sheet(excel, book, sheet, target, *, preserve_borders=True) -
     body = columns = rows = corner = None
     returned_pixels = False
 
-    with _physical_pixels():
+    with _physical_pixels(), _without_animations(excel):
         try:
             source_window = excel.ActiveWindow
             if source_window is None or str(source_window.ActiveSheet.Parent.Name) != str(book.Name):

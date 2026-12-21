@@ -205,6 +205,20 @@ def test_native_heading_anchor_excludes_activation_border_but_requires_exact_int
         _heading_origin(frame, signature, 70)
 
 
+@pytest.mark.parametrize("enabled", [True, False, None])
+def test_capture_restores_animation_setting_on_error(enabled):
+    from xlvbatools.workbook._native_capture import _without_animations
+
+    excel = SimpleNamespace()
+    if enabled is not None:
+        excel.EnableAnimations = enabled
+    with pytest.raises(RuntimeError, match="capture interrupted"):
+        with _without_animations(excel):
+            assert not getattr(excel, "EnableAnimations", None)
+            raise RuntimeError("capture interrupted")
+    assert vars(excel) == ({} if enabled is None else {"EnableAnimations": enabled})
+
+
 def test_stale_zoom_marker_requires_exact_same_size_reference():
     from xlvbatools.workbook._native_capture import _source_heading_origin, NativeCaptureError
 

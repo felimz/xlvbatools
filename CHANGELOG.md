@@ -16,6 +16,8 @@ All notable changes are documented here. This project follows
 - Cropped screenshots refresh the scroll position before capture. If the
   source heading still shows a previous zoom, an exact match against the
   same-size reference heading can locate the grid without rescaling pixels.
+  Capture temporarily disables animations in the owned Excel instance and
+  restores the prior setting even when rendering fails.
 
 ### Changed
 
