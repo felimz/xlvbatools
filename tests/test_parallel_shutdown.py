@@ -36,6 +36,48 @@ def _fake_excel(*, Quit, **attributes):
 class TestShutdownGateUnit:
     """Unit coverage for the per-user Win32 ShutdownGate coordination mutex."""
 
+    @pytest.mark.parametrize("cpu,threads,burst", [
+        (0.0, {1, 2}, False),
+        (296.875, {1, 2}, True),
+        (0.0, {1, 3}, True),
+    ])
+    def test_gate_wait_rechecks_macro_activity_within_deadline(
+        self, monkeypatch, cpu, threads, burst,
+    ):
+        from xlvbatools.core import session as mod
+
+        clock = SimpleNamespace(now=10.0)
+        monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: clock.now))
+        session = mod.ExcelSession("valid.xlsm")
+        session.excel_pid = 123
+        session._macro_invoked = True
+        session._last_activity = (0.0, frozenset({1, 2}))
+        monkeypatch.setattr(mod, "get_process_times", lambda pid: {"kernel_ms": 0, "user_ms": cpu})
+        monkeypatch.setattr(mod, "get_pid_thread_ids", lambda pid: frozenset(threads))
+        pump_messages = Mock()
+        monkeypatch.setattr(session, "_pump_shutdown_messages", pump_messages)
+        settle = Mock(return_value={"settled_quiet": True, "settle_seconds": 1.5})
+        monkeypatch.setattr(session, "_settle_startup_before_quit", settle)
+
+        def acquire(timeout, *, pump):
+            assert timeout == 15.0
+            clock.now += 0.1
+            pump()
+            settle.assert_not_called()
+            clock.now = 23.0  # two seconds remain in the original gate wait
+            pump()
+            return {"acquired": True}
+
+        status = session._acquire_shutdown_gate(SimpleNamespace(acquire=acquire), 15.0)
+        assert pump_messages.call_count == 2
+        assert status["acquired"]
+        if burst:
+            settle.assert_called_once_with(min_age=0.0, max_burst_tail=2.0, min_quiet_samples=6)
+            assert status["activity_rechecks"][0]["settled_quiet"]
+        else:
+            settle.assert_not_called()
+            assert "activity_rechecks" not in status
+
     def test_shutdown_gate_acquires_and_releases_real_mutex(self):
         from xlvbatools.core.process import ShutdownGate
 

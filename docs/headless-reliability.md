@@ -59,10 +59,8 @@ through `Project`; implementation subpackages are not an alternate public API.
   interval uses at most `30ms` of CPU in `250ms` and has the same set of
   Excel thread IDs when available. Two consecutive quiet intervals suffice
   unless a burst or thread change occurs, in which case six are required.
-  Monitoring ends at most `5s` after the floor or the start of the check,
-  whichever is later. It runs before taking the shutdown mutex and consumes
-  the existing operation budget. The process exit grace period and strict
-  cleanup checks are unchanged. With diagnostics enabled, inspect
+  The initial check has a `5s` budget after the floor or the start of
+  monitoring, whichever is later. With diagnostics enabled, inspect
   `shutdown_diagnostics.startup_settle.samples` for `thread_turnover`.
 - Concurrent workers in the same Windows logon session coordinate the short
   post-close `Application.Quit` -> process-exit window through a bounded,
@@ -71,6 +69,13 @@ through `Project`; implementation subpackages are not an alternate public API.
   exit or after 4 seconds, eliminating parallel `MsoAria.dll` / Office
   telemetry teardown contention without serializing workbook work or letting a
   single stalled process block siblings.
+- A macro session can become busy again while waiting for the mutex. During
+  that wait, the worker samples CPU and thread IDs as it pumps messages.
+  Renewed activity triggers another six-interval quiet check before taking
+  the mutex. Each recheck uses at most `5s` of the remaining wait budget.
+  See `cleanup.details.shutdown_gate.activity_rechecks` for the trigger,
+  duration and outcome. The operation timeout, process exit grace period
+  and strict cleanup checks are unchanged.
 - Slow or unclean shutdowns (and opt-in `XLVBA_SHUTDOWN_DIAGNOSTICS=1` runs)
   attach PID-scoped Win32 diagnostics (`cleanup.details["shutdown_diagnostics"]`)
   recording process creation timestamps, per-phase timings, COM retry/HRESULT

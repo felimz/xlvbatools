@@ -79,6 +79,17 @@ _COM_BUSY_HRESULTS = frozenset({
 })
 _EXCEL_CV_ERR_NA = -2146826246  # 0x800A07FA (CVErr(2042) / #N/A when 0 workbooks open)
 _SHORT_SESSION_MIN_POST_STARTUP_SECONDS = 5.5
+_QUIET_CPU_MS = 30.0
+_SAMPLE_INTERVAL = 0.25
+_POST_BURST_SAMPLES = 6
+_MAX_BURST_TAIL = 5.0
+
+
+def _excel_activity(pid: int) -> tuple[float, frozenset[int] | None] | None:
+    times = get_process_times(pid)
+    if times is None:
+        return None
+    return float(times["kernel_ms"]) + float(times["user_ms"]), get_pid_thread_ids(pid)
 
 
 def _extract_hresult(error: BaseException) -> Optional[int]:
@@ -258,6 +269,7 @@ class ExcelSession:
         self._init_delay_seconds: Optional[float] = None
         self._open_failed: bool = False
         self._macro_invoked = False
+        self._last_activity: tuple[float, frozenset[int] | None] | None = None
         self._last_quiet_monotonic: Optional[float] = None
         self._last_non_quiet_monotonic: Optional[float] = None
 
@@ -452,11 +464,11 @@ class ExcelSession:
         self,
         *,
         min_age: float,
-        max_burst_tail: float = 5.0,
-        quiet_cpu_ms: float = 30.0,
-        sample_interval: float = 0.25,
+        max_burst_tail: float = _MAX_BURST_TAIL,
+        quiet_cpu_ms: float = _QUIET_CPU_MS,
+        sample_interval: float = _SAMPLE_INTERVAL,
         min_quiet_samples: int = 2,
-        post_burst_quiet_samples: int = 6,
+        post_burst_quiet_samples: int = _POST_BURST_SAMPLES,
         monitor_lead_seconds: float = 1.5,
     ) -> dict[str, Any]:
         """Check for Office startup or post-macro activity before Quit.
@@ -564,25 +576,23 @@ class ExcelSession:
                 and self.excel_pid is not None
                 and (max_burst_tail > 0 or time.monotonic() < target_deadline)
             ):
-                prev_times = get_process_times(self.excel_pid)
-                if prev_times is not None:
+                previous = _excel_activity(self.excel_pid)
+                if previous is not None:
                     cpu_sampling_available = True
-                    prev_cpu = float(prev_times["kernel_ms"]) + float(prev_times["user_ms"])
-                    prev_threads = get_pid_thread_ids(self.excel_pid)
+                    prev_cpu, prev_threads = previous
                     while time.monotonic() < tail_deadline:
                         sample_end = min(tail_deadline, time.monotonic() + sample_interval)
                         if not _wait_slice(sample_end):
                             break
                         now = time.monotonic()
-                        cur_times = get_process_times(self.excel_pid)
-                        if cur_times is None:
+                        self._last_activity = _excel_activity(self.excel_pid)
+                        if self._last_activity is None:
                             if not is_process_running(self.excel_pid):
                                 exited_during_settle = True
                             break
-                        cur_cpu = float(cur_times["kernel_ms"]) + float(cur_times["user_ms"])
+                        cur_cpu, threads = self._last_activity
                         delta_cpu = max(0.0, cur_cpu - prev_cpu)
                         prev_cpu = cur_cpu
-                        threads = get_pid_thread_ids(self.excel_pid)
                         cur_tc = len(threads) if threads is not None else None
                         tc_delta: Optional[int] = (
                             cur_tc - len(prev_threads)
@@ -671,6 +681,53 @@ class ExcelSession:
             "samples": samples,
         }
 
+    def _acquire_shutdown_gate(self, gate: ShutdownGate, timeout: float) -> dict[str, Any]:
+        """Recheck late Excel bursts while queued, never while holding the mutex."""
+        if not self._macro_invoked or self._last_activity is None or self.excel_pid is None:
+            return gate.acquire(timeout, pump=self._pump_shutdown_messages)
+
+        pid = self.excel_pid
+        checked = time.monotonic()
+        deadline = checked + timeout
+        rechecks = []
+
+        def pump() -> None:
+            nonlocal checked
+            self._pump_shutdown_messages()
+            now = time.monotonic()
+            if now - checked < _SAMPLE_INTERVAL or now >= deadline:
+                return
+            checked = now
+            previous = self._last_activity
+            current = self._last_activity = _excel_activity(pid)
+            if previous is None or current is None:
+                return
+            old_cpu, old_ids = previous
+            cpu, ids = current
+            turnover = ids is not None and old_ids is not None and ids != old_ids
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (cpu - old_cpu <= _QUIET_CPU_MS and not turnover):
+                return
+            # A long queue can outlast the quiet period observed after close.
+            # Let other workers take the gate while this process settles again.
+            info = self._settle_startup_before_quit(
+                min_age=0.0,
+                max_burst_tail=min(_MAX_BURST_TAIL, remaining),
+                min_quiet_samples=_POST_BURST_SAMPLES,
+            )
+            rechecks.append({
+                "delta_cpu_ms": round(cpu - old_cpu, 3),
+                "thread_turnover": turnover,
+                "settled_quiet": info["settled_quiet"],
+                "settle_seconds": info["settle_seconds"],
+            })
+            checked = time.monotonic()
+
+        status = gate.acquire(timeout, pump=pump)
+        if rechecks:
+            status["activity_rechecks"] = rechecks
+        return status
+
     def __enter__(self):
         import win32com.client
 
@@ -679,6 +736,7 @@ class ExcelSession:
 
         self._initialize_com()
         self._macro_invoked = False
+        self._last_activity = None
 
         if self.kill_on_enter:
             if is_excel_running():
@@ -1069,10 +1127,7 @@ class ExcelSession:
         gate_status: Optional[dict[str, Any]] = None
         if gate is not None:
             gate_timeout = min(15.0, max(5.0, self.exit_grace_period * 0.75))
-            gate_status = gate.acquire(
-                gate_timeout,
-                pump=self._pump_shutdown_messages,
-            )
+            gate_status = self._acquire_shutdown_gate(gate, gate_timeout)
             phase_timings["shutdown_gate_wait_seconds"] = round(
                 float(gate_status.get("wait_seconds", 0.0)), 6,
             )
