@@ -8,11 +8,10 @@ in the current working directory.
 import importlib.resources
 import json
 import os
-import shutil
+import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from xlvbatools.config.schema import XlvbaConfig
 from xlvbatools.errors import ConfigurationError
@@ -136,6 +135,45 @@ def _find_workbook() -> str | None:
     return None
 
 
+READ_ORDER = (".agents/AGENTS.md", ".agents/skills/xlvba-toolchain/SKILL.md")
+_PROCEDURES = {
+    "setup": ".agents/skills/get-started/SKILL.md",
+    "source_review": ".agents/skills/source-review/SKILL.md",
+    "vba_sync": ".agents/skills/vba-edit/SKILL.md",
+    "inspection_and_edits": ".agents/skills/workbook/SKILL.md",
+    "macro_and_workflow": ".agents/skills/excel-workflow/SKILL.md",
+    "diagnosis": ".agents/skills/vba-debug/SKILL.md",
+}
+# Preserve both sets of public JSON keys while maintaining one route per task.
+TASK_GUIDES = {
+    **_PROCEDURES,
+    **{f"{task}_skill": path for task, path in _PROCEDURES.items()},
+    "python": ".agents/skills/xlvba-toolchain/references/python-rules.md",
+    "vba": ".agents/skills/xlvba-toolchain/references/vba-rules.md",
+}
+
+def _agent_bundle() -> dict[str, bytes]:
+    """Install only declared routes, even if a build directory contains old templates."""
+    root = importlib.resources.files("xlvbatools").joinpath("templates/agents")
+    files = {}
+    for route in sorted(set(READ_ORDER) | set(TASK_GUIDES.values())):
+        relative = route.removeprefix(".agents/")
+        if relative != "AGENTS.md" and not relative.startswith("skills/"):
+            raise ValueError(f"Unsupported agent template path: {route}")
+        content = root.joinpath(*relative.split("/")).read_bytes()
+        if re.search(r"(?i)(?:^|[/(`\\])(?:rules|workflows)[/\\]", content.decode("utf-8")):
+            raise ValueError(f"Legacy guidance reference in {route}")
+        files[relative] = content
+    return files
+
+
+def _check_agent_target(path: Path) -> None:
+    parts = [part.casefold() for part in path.parts]
+    for parent, child in zip(parts, parts[1:]):
+        if parent in {".agents", ".agent"} and child in {"rules", "workflows"}:
+            raise ValueError(f"Refusing legacy guidance destination: {path}")
+
+
 def install_agents_template(
     destination: str | os.PathLike[str] = ".agents",
     *,
@@ -147,29 +185,24 @@ def install_agents_template(
     skipped: list[str] = []
     overwritten: list[str] = []
     try:
-        templates_path = importlib.resources.files("xlvbatools").joinpath("templates/agents")
+        # Validate the entire bundle and destination before replacing any file.
+        bundle = _agent_bundle()
+        for relative in bundle:
+            target = destination_path / relative
+            resolved = target.resolve()
+            _check_agent_target(resolved)
+            if resolved != target:
+                raise ValueError(f"Redirected agent template path: {target}")
 
-        def copy_resource_dir(resource_path: Any, relative: Path) -> None:
-            for entry in resource_path.iterdir():
-                if entry.name == "__pycache__":
-                    continue
-                entry_relative = relative / entry.name
-                dest_path = destination_path / entry_relative
-                if entry.is_dir():
-                    copy_resource_dir(entry, entry_relative)
-                elif entry.is_file():
-                    relative_text = entry_relative.as_posix()
-                    if dest_path.exists() and not force:
-                        skipped.append(relative_text)
-                        continue
-                    existed = dest_path.exists()
-                    dest_path.parent.mkdir(parents=True, exist_ok=True)
-                    with entry.open("rb") as sf:
-                        with dest_path.open("wb") as df:
-                            shutil.copyfileobj(sf, df)
-                    (overwritten if existed else installed).append(relative_text)
-
-        copy_resource_dir(templates_path, Path())
+        for relative, content in bundle.items():
+            dest_path = destination_path / relative
+            existed = dest_path.exists()
+            if existed and not force:
+                skipped.append(relative)
+                continue
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(content)
+            (overwritten if existed else installed).append(relative)
         return AgentTemplateInstallOutput(
             destination=str(destination_path),
             installed=tuple(sorted(installed)),

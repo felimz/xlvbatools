@@ -1,8 +1,3 @@
----
-trigger: model_decision
-description: Edit exported VBA modules, document classes and forms for predictable headless Excel execution.
----
-
 # VBA changes that survive a round trip
 
 ## Keep the workbook contract
@@ -32,5 +27,5 @@ description: Edit exported VBA modules, document classes and forms for predictab
 - Keep startup events suppressed during source operations. Never run `taskkill /im EXCEL.EXE` or attach to a user's open workbook.
 
 Verify the changed behavior and a meaningful failure case using the
-[edit procedure](../workflows/vba-edit.md). If only source review was
-requested, stop at [offline analysis](../workflows/source-review.md).
+[edit procedure](../../vba-edit/SKILL.md). If only source review was
+requested, stop at [offline analysis](../../source-review/SKILL.md).

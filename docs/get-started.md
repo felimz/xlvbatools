@@ -294,7 +294,7 @@ native Excel bitmap before adding headers or gridlines; treat
 `error.code == "render_content_mismatch"` as a failed visual artifact and
 retain its per-attempt metrics for diagnosis.
 
-For unattended qualification use the [wrapper checks](../.agents/rules/python-rules.md)
+For unattended qualification use the [wrapper checks](../.agents/skills/xlvba-toolchain/references/python-rules.md)
 to record Excel and worker status even when the operation fails.
 Every operation method above returns an `OperationResult`. Call
 `require_success()` to obtain its typed data or raise `OperationFailedError`.
@@ -378,7 +378,7 @@ directly to the same supported `Project.run()` arguments.
 
 ## Safe edit and verify cycle
 
-Follow the [VBA sync procedure](../.agents/workflows/vba-edit.md). Compare
+Follow the [VBA sync procedure](../.agents/skills/vba-edit/SKILL.md). Compare
 the current copies before choosing an export or injection. Keep the checkpoint
 ID, review a dry run and verify the saved component statuses. Run a macro
 only when the task calls for executing trusted code.

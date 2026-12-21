@@ -7,18 +7,17 @@ description: Use xlvba or xlvbatools.Project to lint and sync exported VBA, insp
 
 Read the [operating rules](../../AGENTS.md) once. Match the requested outcome
 below. Open only the matching guide and any rules for code you actually edit.
-Paths are relative to this file. If the bundle is incomplete, use
-`xlvba agents install` from the project root to fill missing files.
+Paths are relative to this file. For an incomplete or older bundle, stage `xlvba agents install --destination PATH` in a fresh directory and compare before merging local changes.
 
 | Request | Start here | Evidence to return |
 | --- | --- | --- |
-| Set up a project or check a version | [Setup](../../workflows/get-started.md) | Resolved package, config and target |
-| Review a warning, trace calls, format source | [Source review](../../workflows/source-review.md) | Reproduction, affected symbols and remaining findings |
-| Extract, reconcile, inject or verify VBA | [VBA sync](../../workflows/vba-edit.md) | Direction, checkpoint, component differences |
-| Read cells, capture a range or persist an edit | [Workbook inspection and edits](../../workflows/workbook.md) | Relevant values, verified image or saved readback |
-| Run a macro or share state across steps | [Excel execution](../../workflows/excel-workflow.md) | Expected outputs, step status and save decision |
-| Investigate errors, hangs or forced shutdown | [Diagnosis](../../workflows/vba-debug.md) | First failure, side effects and cleanup |
-| Write a wrapper or change VBA | [Python rules](../../rules/python-rules.md) or [VBA rules](../../rules/vba-rules.md) | A focused regression check |
+| Set up a project or check a version | [Setup](../get-started/SKILL.md) | Resolved package, config and target |
+| Review a warning, trace calls, format source | [Source review](../source-review/SKILL.md) | Reproduction, affected symbols and remaining findings |
+| Extract, reconcile, inject or verify VBA | [VBA sync](../vba-edit/SKILL.md) | Direction, checkpoint, component differences |
+| Read cells, capture a range or persist an edit | [Workbook inspection and edits](../workbook/SKILL.md) | Relevant values, verified image or saved readback |
+| Run a macro or share state across steps | [Excel execution](../excel-workflow/SKILL.md) | Expected outputs, step status and save decision |
+| Investigate errors, hangs or forced shutdown | [Diagnosis](../vba-debug/SKILL.md) | First failure, side effects and cleanup |
+| Write a wrapper or change VBA | [Python rules](references/python-rules.md) or [VBA rules](references/vba-rules.md) | A focused regression check |
 
 ## Interpret one operation at a time
 

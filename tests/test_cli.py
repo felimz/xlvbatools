@@ -272,13 +272,14 @@ def test_cli_init(tmp_path, monkeypatch, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["data"]["agents_status"] == "installed"
     assert os.path.exists(".agents")
+    assert set(os.listdir(".agents")) == {"AGENTS.md", "skills"}
     assert os.path.exists(".agents/AGENTS.md")
     assert os.path.exists(".agents/skills/xlvba-toolchain/SKILL.md")
-    assert os.path.exists(".agents/workflows/get-started.md")
-    assert os.path.exists(".agents/workflows/vba-debug.md")
-    assert os.path.exists(".agents/workflows/vba-edit.md")
-    assert os.path.exists(".agents/rules/vba-rules.md")
-    assert os.path.exists(".agents/rules/python-rules.md")
+    assert os.path.exists(".agents/skills/get-started/SKILL.md")
+    assert os.path.exists(".agents/skills/vba-debug/SKILL.md")
+    assert os.path.exists(".agents/skills/vba-edit/SKILL.md")
+    assert os.path.exists(".agents/skills/xlvba-toolchain/references/vba-rules.md")
+    assert os.path.exists(".agents/skills/xlvba-toolchain/references/python-rules.md")
 
 
 @pytest.mark.unit
@@ -306,18 +307,24 @@ def test_agents_install_is_incremental_and_force_is_scoped(tmp_path, monkeypatch
     agents_file = tmp_path / ".agents/AGENTS.md"
     original = agents_file.read_bytes()
     agents_file.write_text("project customization", encoding="utf-8")
+    entry = tmp_path / ".agents/skills/vba-edit/SKILL.md"
+    packaged = entry.read_bytes()
+    entry.write_text("custom version", encoding="utf-8")
     custom_file = tmp_path / ".agents/project-only.md"
     custom_file.write_text("keep me", encoding="utf-8")
 
     main(["agents", "install"])
     second = json.loads(capsys.readouterr().out)
     assert "AGENTS.md" in second["data"]["skipped"]
+    assert "skills/vba-edit/SKILL.md" in second["data"]["skipped"]
+    assert entry.read_text(encoding="utf-8") == "custom version"
     assert agents_file.read_text(encoding="utf-8") == "project customization"
 
     main(["agents", "install", "--force"])
     forced = json.loads(capsys.readouterr().out)
     assert "AGENTS.md" in forced["data"]["overwritten"]
     assert agents_file.read_bytes() == original
+    assert entry.read_bytes() == packaged
     assert custom_file.read_text(encoding="utf-8") == "keep me"
 
 
@@ -865,3 +872,29 @@ def test_invalid_search_regex_returns_failure_envelope(tmp_path, monkeypatch, ca
         main(["search", "[", "--regex", "--source", str(tmp_path)])
     assert error.value.code == 2
     assert json.loads(capsys.readouterr().out)["error"]["code"] == "invalid_pattern"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("force", [False, True])
+def test_agent_install_copies_only_declared_files(tmp_path, monkeypatch, force):
+    import shutil
+    from pathlib import Path
+
+    from xlvbatools.cli import init_cmd
+
+    source = Path(init_cmd.__file__).parents[1]
+    package = tmp_path / "package"
+    root = package / "templates/agents"
+    shutil.copytree(source / "templates/agents", root)
+    for extra in ("notes/draft.md", "skills/unlisted/SKILL.md", "skills/vba-edit/draft.md"):
+        path = root / extra
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("local draft", encoding="utf-8")
+    monkeypatch.setattr(init_cmd.importlib.resources, "files", lambda name: package)
+    dest = tmp_path / ".agents"
+    init_cmd.install_agents_template(dest, force=force)
+    expected = set(init_cmd.READ_ORDER) | set(init_cmd.TASK_GUIDES.values())
+    actual = {p.relative_to(tmp_path).as_posix() for p in dest.rglob("*") if p.is_file()}
+    assert actual == expected
+    for route in actual:
+        assert (tmp_path / route).read_bytes() == (root / route.removeprefix(".agents/")).read_bytes()

@@ -129,7 +129,7 @@ are private worker backends and should not be used by application wrappers.
 ## CLI
 
 Choose individual commands for the task. Before syncing an existing project,
-[compare both copies](.agents/workflows/vba-edit.md) and keep a checkpoint.
+[compare both copies](.agents/skills/vba-edit/SKILL.md) and keep a checkpoint.
 Run macros only on trusted workbooks. Review lint findings before updating
 a baseline.
 

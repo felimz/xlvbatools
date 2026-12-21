@@ -1071,30 +1071,13 @@ def _cmd_agents(args):
             print(f"Start with {os.path.join(output.destination, 'AGENTS.md')}.")
         return
 
-    task_guides = {
-        "setup": ".agents/workflows/get-started.md",
-        "source_review": ".agents/workflows/source-review.md",
-        "vba_sync": ".agents/workflows/vba-edit.md",
-        "inspection_and_edits": ".agents/workflows/workbook.md",
-        "macro_and_workflow": ".agents/workflows/excel-workflow.md",
-        "diagnosis": ".agents/workflows/vba-debug.md",
-        "setup_skill": ".agents/skills/get-started/SKILL.md",
-        "source_review_skill": ".agents/skills/source-review/SKILL.md",
-        "vba_sync_skill": ".agents/skills/vba-edit/SKILL.md",
-        "inspection_and_edits_skill": ".agents/skills/workbook/SKILL.md",
-        "macro_and_workflow_skill": ".agents/skills/excel-workflow/SKILL.md",
-        "diagnosis_skill": ".agents/skills/vba-debug/SKILL.md",
-        "python": ".agents/rules/python-rules.md",
-        "vba": ".agents/rules/vba-rules.md",
-    }
+    from xlvbatools.cli.init_cmd import READ_ORDER, TASK_GUIDES
+
     guidance = {
         "public_boundary": ["xlvbatools.Project", "xlvba CLI"],
         "private_boundaries": ["raw COM sessions", "worker transport files"],
-        "read_order": [
-            ".agents/AGENTS.md",
-            ".agents/skills/xlvba-toolchain/SKILL.md",
-        ],
-        "task_guides": task_guides,
+        "read_order": list(READ_ORDER),
+        "task_guides": TASK_GUIDES,
         "safety_requirements": [
             "never terminate Excel globally",
             "check the requested result, graceful Excel shutdown and worker exit",
@@ -1161,7 +1144,7 @@ Start here:
 
 Choose the relevant guide:
 """
-    help_text += "\n".join(f"    {task}: {path}" for task, path in task_guides.items())
+    help_text += "\n".join(f"    {task}: {path}" for task, path in TASK_GUIDES.items())
     help_text += "\n\nSafety requirements:\n"
     help_text += "\n".join(f"  - {rule}" for rule in guidance["safety_requirements"])
     print(help_text)

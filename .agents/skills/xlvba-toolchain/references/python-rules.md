@@ -1,9 +1,3 @@
----
-trigger: glob
-globs: "**/*.py, pyproject.toml"
-description: Build and test Python wrappers for xlvbatools using the public API and independent Excel and worker evidence.
----
-
 # Python wrappers
 
 Import names exported by `xlvbatools.__all__` from the package root. Use
@@ -45,7 +39,7 @@ def checked_native(result: OperationResult):
 Check the returned typed output against the actual requirement. For offline
 `project.lint_source()` inspect findings even on failure and use
 `require_success()` without demanding an Excel report. In JSON the derived
-`is_clean` properties are absent. See the [raw fields](../skills/xlvba-toolchain/SKILL.md).
+`is_clean` properties are absent. See the [raw fields](../SKILL.md).
 
 ## Test the boundary
 

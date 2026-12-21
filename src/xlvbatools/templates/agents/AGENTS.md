@@ -29,6 +29,3 @@ possibly started operation automatically.
 Report the specific result, evidence and remaining uncertainty. Distinguish
 source lint, live compilation, macro behavior and a saved workbook. Share
 only the relevant range, finding or diagnostic, keeping sensitive data local.
-
-
-The named skills in `skills/` expose the corresponding procedures in `workflows/` for clients that discover skills. Use one relevant procedure for the task.

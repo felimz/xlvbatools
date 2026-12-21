@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import zipfile
 
 import pytest
 
@@ -113,6 +114,7 @@ def test_built_wheel_exposes_public_wrapper_api(request, tmp_path):
     )
     assert workflow_command["input_schema"]["workflow_schema_version"] == "1.0"
 
+    existing = set(outside.iterdir())
     agent_install = subprocess.run(
         [str(consumer_xlvba), "agents", "install"],
         cwd=outside,
@@ -128,17 +130,28 @@ def test_built_wheel_exposes_public_wrapper_api(request, tmp_path):
         path.relative_to(templates).as_posix(): path.read_bytes()
         for path in templates.rglob("*.md")
     }
+    with zipfile.ZipFile(wheel) as archive:
+        prefix = "xlvbatools/templates/agents/"
+        shipped = {name.removeprefix(prefix) for name in archive.namelist()
+                   if name.startswith(prefix) and not name.endswith("/")}
+    assert shipped == set(expected)
+    assert all(name == "AGENTS.md" or name.startswith("skills/") for name in shipped)
     assert install_payload["data"]["installed"] == sorted(expected)
     for relative, contents in expected.items():
         assert (outside / ".agents" / relative).read_bytes() == contents, relative
-    for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "xlvbatools.toml"):
-        assert not (outside / name).exists()
+    assert set(outside.iterdir()) == existing | {outside / ".agents"}
 
     guidance = subprocess.run(
         [str(consumer_xlvba), "agents"], cwd=outside, check=True,
         capture_output=True, text=True, timeout=30,
     )
     routes = json.loads(guidance.stdout)["data"]
+    tasks = routes["task_guides"]
+    for key in ("setup", "source_review", "vba_sync", "inspection_and_edits",
+                "macro_and_workflow", "diagnosis"):
+        assert tasks[key] == tasks[key + "_skill"]
+        assert tasks[key].endswith("/SKILL.md")
+        assert (outside / tasks[key]).is_file()
     assert set(routes["read_order"] + list(routes["task_guides"].values())) == {
         f".agents/{relative}" for relative in expected
     }

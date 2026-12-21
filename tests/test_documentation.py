@@ -48,17 +48,18 @@ def test_active_agent_guidance_matches_packaged_templates():
 
 
 @pytest.mark.unit
-def test_project_entry_points_share_instructions_and_skill_reaches_all_guides():
-    for name in ("CLAUDE.md", "GEMINI.md"):
-        directive = (ROOT / name).read_text(encoding="utf-8").strip()
-        assert directive.startswith("@")
-        assert (ROOT / directive[1:]).resolve() == ROOT / "AGENTS.md"
+def test_root_guide_reaches_the_complete_skill_bundle():
+    guide = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    routes = set(re.findall(r"\]\(([^)]+)\)", guide))
+    assert {".agents/AGENTS.md", ".agents/skills/xlvba-toolchain/SKILL.md"} <= routes
 
     bundle = ROOT / ".agents"
     skill = bundle / "skills/xlvba-toolchain/SKILL.md"
     links = re.findall(r"\]\(([^)]+)\)", skill.read_text(encoding="utf-8"))
     assert {(skill.parent / link).resolve() for link in links} == {
-        bundle / "AGENTS.md", *bundle.glob("rules/*.md"), *bundle.glob("workflows/*.md")
+        bundle / "AGENTS.md",
+        *(bundle / "skills/xlvba-toolchain/references").glob("*.md"),
+        *(p for p in bundle.glob("skills/*/SKILL.md") if p != skill),
     }
 
 
@@ -68,7 +69,7 @@ def test_agent_command_examples_parse_and_bound_excel_execution():
 
     parser = build_parser()
     commands = set()
-    for guide in (ROOT / ".agents/workflows").glob("*.md"):
+    for guide in (ROOT / ".agents/skills").glob("*/SKILL.md"):
         text = guide.read_text(encoding="utf-8")
         for block in re.findall(r"```powershell\n(.*?)```", text, re.DOTALL):
             for line in block.splitlines():
@@ -91,7 +92,7 @@ def test_agent_workflow_request_validates_and_reads_back_in_the_same_session():
     from xlvbatools import WORKFLOW_SCHEMA_VERSION, InspectStep, MacroStep, ModifyStep
     from xlvbatools.workflow import _steps_from_payload
 
-    guide = (ROOT / ".agents/workflows/excel-workflow.md").read_text(encoding="utf-8")
+    guide = (ROOT / ".agents/skills/excel-workflow/SKILL.md").read_text(encoding="utf-8")
     request = json.loads(guide.split("```json\n", 1)[1].split("```", 1)[0])
     assert request["workflow_schema_version"] == WORKFLOW_SCHEMA_VERSION
     inputs, calculate, results = _steps_from_payload(request["steps"])
@@ -198,7 +199,7 @@ def test_get_started_covers_supported_invocation_contract():
     missing = [snippet for snippet in required_snippets if snippet not in guide]
     assert not missing, missing
 
-    workflow = (ROOT / ".agents/workflows/get-started.md").read_text(
+    workflow = (ROOT / ".agents/skills/get-started/SKILL.md").read_text(
         encoding="utf-8"
     )
     assert "from xlvbatools import Project" in workflow
@@ -207,7 +208,7 @@ def test_get_started_covers_supported_invocation_contract():
     assert "--no-save" in workflow
     assert "Default stdout is one JSON result envelope" in workflow
     assert "Not currently exposed by `xlvba run`" not in guide
-    assert "excel-workflow.md" in workflow
+    assert "excel-workflow/SKILL.md" in workflow
 
     workflow_guide = (ROOT / "docs/workflows.md").read_text(encoding="utf-8")
     assert '"workflow_schema_version": "1.0"' in workflow_guide
@@ -234,10 +235,10 @@ def test_agent_installation_and_discovery_are_documented():
 
 @pytest.mark.unit
 def test_vba_agent_rule_explicitly_forbids_global_excel_termination():
-    rules = (ROOT / ".agents/rules/vba-rules.md").read_text(encoding="utf-8")
+    rules = (ROOT / ".agents/skills/xlvba-toolchain/references/vba-rules.md").read_text(encoding="utf-8")
     assert "Never run `taskkill /im EXCEL.EXE`" in rules
     assert "Only an operation-owned PID" in (
-        ROOT / ".agents/rules/python-rules.md"
+        ROOT / ".agents/skills/xlvba-toolchain/references/python-rules.md"
     ).read_text(encoding="utf-8")
 
 
