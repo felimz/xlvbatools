@@ -11,8 +11,11 @@ All notable changes are documented here. This project follows
 ### Fixed
 
 - Native worksheet capture now checks the reference grid on both axes.
-  When Excel still shows a fill from the previous sheet, the capture worker
-  requests up to two repaints before reporting a calibration failure.
+  It targets the reference workbook's own window and requests up to two
+  repaints if Excel still shows a fill from the previous sheet.
+- Cropped screenshots refresh the scroll position before capture. If the
+  source heading still shows a previous zoom, an exact match against the
+  same-size reference heading can locate the grid without rescaling pixels.
 
 ### Changed
 

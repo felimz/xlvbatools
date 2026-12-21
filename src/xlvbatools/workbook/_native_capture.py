@@ -260,13 +260,35 @@ def _heading_origin(pixels, signature, maximum_width):
     raise NativeCaptureError("Native worksheet heading pixels did not match their reference")
 
 
+def _source_heading_origin(pixels, original, reference, maximum_width):
+    """Require an exact heading match at the measured zoom, even during activation."""
+    try:
+        return _heading_origin(pixels, original, maximum_width)
+    except NativeCaptureError:
+        # Excel can report the new zoom before repainting the initial source
+        # corner. The independently rendered ruler uses the same font and zoom.
+        if reference.size != original.size:
+            raise
+        return _heading_origin(pixels, reference, maximum_width)
+
+
+def _refresh_view(excel, window, row, column):
+    """Commit the scroll on the intended window before reading its canvas."""
+    window.Activate()
+    excel.ScreenUpdating = False
+    try:
+        window.ScrollRow, window.ScrollColumn = row, column
+    finally:
+        excel.ScreenUpdating = True
+
+
 def _prepare(excel, book, row, column, outside, viewport, signature=None, maximum_header_width=256):
     import win32gui
 
     book.Activate()
     sheet = book.Worksheets(1)
     sheet.Activate()
-    window = excel.ActiveWindow
+    window = book.Windows(1)
     try:
         sheet.Cells(*outside).Select()
         window.DisplayHeadings = True
@@ -279,10 +301,9 @@ def _prepare(excel, book, row, column, outside, viewport, signature=None, maximu
             excel.Visible = True
             book.Activate()
             sheet.Activate()
-            window = excel.ActiveWindow
-            window.ScrollRow, window.ScrollColumn = row, column
             hwnd = _frame(window)
             win32gui.SetWindowPos(hwnd, 0, -30000, -30000, *viewport, 0x0004 | 0x0010)
+        _refresh_view(excel, window, row, column)
         canvas = _canvas(window)
         _paint(canvas)
         origin = win32gui.ClientToScreen(canvas, (0, 0))
@@ -447,6 +468,7 @@ def capture_native_sheet(excel, book, sheet, target, *, preserve_borders=True) -
             source_window.ScrollRow = source_window.ScrollColumn = 1
             win32gui.SetWindowPos(hwnd, 0, -30000, -30000, 1600, 1000, 0x0004 | 0x0010)
             excel.Visible = True
+            _refresh_view(excel, source_window, 1, 1)
             canvas = _canvas(source_window)
             _paint(canvas)
             origin = win32gui.ClientToScreen(canvas, (0, 0))
@@ -470,7 +492,7 @@ def capture_native_sheet(excel, book, sheet, target, *, preserve_borders=True) -
             excel.Visible = False
             reference = excel.Workbooks.Add()
             reference_sheet = reference.Worksheets(1)
-            reference_window = excel.ActiveWindow
+            reference_window = reference.Windows(1)
             reference_window.Zoom = zoom
             reference_window.DisplayGridlines = True
             reference_window.GridlineColorIndex = -4105
@@ -547,11 +569,14 @@ def capture_native_sheet(excel, book, sheet, target, *, preserve_borders=True) -
                     source_window.DisplayHeadings = True
                     win32gui.SetWindowPos(hwnd, 0, -30000, -30000, *viewport, 0x0004 | 0x0010)
                     excel.Visible = True
+                    _refresh_view(excel, source_window, row, column)
                     canvas = _canvas(source_window)
                     _paint(canvas)
                     _, _, sw, sh = win32gui.GetClientRect(canvas)
                     with _window_pixels(canvas) as pixels:
-                        source_left, source_top = _heading_origin(pixels, source_signature, header_w)
+                        source_left, source_top = _source_heading_origin(
+                            pixels, source_signature, signature, header_w,
+                        )
                         if source_left + tile_width > sw - 96 or source_top + tile_height > sh - 96:
                             raise NativeCaptureError("Source tile does not fit the native viewport")
                         tiles.append({

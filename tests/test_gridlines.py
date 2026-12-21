@@ -205,6 +205,23 @@ def test_native_heading_anchor_excludes_activation_border_but_requires_exact_int
         _heading_origin(frame, signature, 70)
 
 
+def test_stale_zoom_marker_requires_exact_same_size_reference():
+    from xlvbatools.workbook._native_capture import _source_heading_origin, NativeCaptureError
+
+    reference = Image.new("RGB", (8, 23), "black")
+    ImageDraw.Draw(reference).polygon(((0, 18), (5, 10), (5, 18)), fill="gray")
+    stale = reference.copy()
+    stale.putpixel((5, 10), (1, 2, 3))
+    frame = Image.new("RGB", (100, 60), "white")
+    frame.paste(reference, (29, 0))
+    assert _source_heading_origin(frame, stale, reference, 70) == (37, 23)
+    with pytest.raises(NativeCaptureError):
+        _source_heading_origin(frame, stale, reference.crop((0, 0, 8, 22)), 70)
+    frame.putpixel((34, 10), (4, 5, 6))
+    with pytest.raises(NativeCaptureError):
+        _source_heading_origin(frame, stale, reference, 70)
+
+
 @pytest.mark.parametrize("mode", ["native", "forced", "off", "custom"])
 @pytest.mark.parametrize("fail", [False, True])
 def test_capture_restores_the_target_view_even_on_failure(mode, fail):
