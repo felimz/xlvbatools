@@ -655,10 +655,10 @@ def _snapshot_pid_tids(pid: int) -> Optional[list[int]]:
         _kernel32.CloseHandle(snap)
 
 
-def get_pid_thread_count(pid: int) -> Optional[int]:
-    """Return the live thread count for one exact PID, or None if unavailable."""
+def get_pid_thread_ids(pid: int) -> Optional[frozenset[int]]:
+    """Return the live threads for one exact PID, independent of enumeration order."""
     tids = _snapshot_pid_tids(pid)
-    return len(tids) if tids is not None else None
+    return frozenset(tids) if tids is not None else None
 
 
 def _file_version_string(file_path: str) -> Optional[str]:

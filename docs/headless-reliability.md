@@ -50,12 +50,18 @@ through `Project`; implementation subpackages are not an alternate public API.
   past Office's deferred post-startup background initialization bursts before
   acquiring `ShutdownGate` and calling `Application.Quit`. The floor is
   measured from `DispatchEx` completion (`6.8s` default for rejected opens,
-  overridable via `XLVBA_REJECTED_OPEN_MIN_AGE`). Monitoring begins `1.5s`
-  before the floor, checks both CPU delta (`<= 30ms`) and thread-count
-  stability, and requires `1.5s` (`6` consecutive `250ms` samples) of
-  continuous quiet whenever a startup burst or thread-count transition is
-  detected (bounded to `5.0s`), adding `0.0s` overhead to normal workflows
-  while preventing `MsoUninit` forced-termination stalls.
+  overridable via `XLVBA_REJECTED_OPEN_MIN_AGE`).
+- Sessions that call `Application.Run` also check for activity after
+  `Workbook.Close`, even when the macro raised an error or the session is
+  already past the startup floor. Excel can still be retiring threads while
+  VBA unloads. Long sessions that did not run a macro skip this check.
+  Monitoring starts after close, at most `1.5s` before the floor. A quiet
+  interval uses at most `30ms` of CPU in `250ms` and has the same set of
+  Excel thread IDs when available. Two consecutive quiet intervals suffice
+  unless a burst or thread change occurs, in which case six are required.
+  The initial check has a `5s` budget after the floor or the start of
+  monitoring, whichever is later. With diagnostics enabled, inspect
+  `shutdown_diagnostics.startup_settle.samples` for `thread_turnover`.
 - Concurrent workers in the same Windows logon session coordinate the short
   post-close `Application.Quit` -> process-exit window through a bounded,
   STA-pumping per-user Win32 named mutex (`Local\xlvbatools-excel-shutdown-v1`,
@@ -63,6 +69,14 @@ through `Project`; implementation subpackages are not an alternate public API.
   exit or after 4 seconds, eliminating parallel `MsoAria.dll` / Office
   telemetry teardown contention without serializing workbook work or letting a
   single stalled process block siblings.
+- A session can become busy again while waiting for the mutex, even after
+  Excel rejects a workbook. Workers that sampled activity before the wait
+  keep checking CPU and thread IDs as they pump messages.
+  Renewed activity triggers another six-interval quiet check before taking
+  the mutex. Each recheck uses at most `5s` of the remaining wait budget.
+  See `cleanup.details.shutdown_gate.activity_rechecks` for the trigger,
+  duration and outcome. The operation timeout, process exit grace period
+  and strict cleanup checks are unchanged.
 - Slow or unclean shutdowns (and opt-in `XLVBA_SHUTDOWN_DIAGNOSTICS=1` runs)
   attach PID-scoped Win32 diagnostics (`cleanup.details["shutdown_diagnostics"]`)
   recording process creation timestamps, per-phase timings, COM retry/HRESULT

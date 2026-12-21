@@ -1,4 +1,4 @@
-"""Regression coverage for rejected-open Excel shutdown settling and diagnostics."""
+"""Regression coverage for Excel shutdown after rejected opens and macro calls."""
 
 from __future__ import annotations
 
@@ -263,6 +263,59 @@ class TestRejectedOpenShutdownUnit:
         probe._excel_ready_monotonic = 6.0  # 4.0s post-startup < 5.5s (even though total age=10s)
         assert probe._startup_settle_min_age(had_open_workbook=True) == pytest.approx(5.5)
 
+    @pytest.mark.parametrize("raises", [False, True])
+    def test_long_macro_checks_for_thread_turnover_after_close(self, monkeypatch, raises):
+        from xlvbatools.core import session as session_module
+
+        # The affected session was already 17.7s past DispatchEx. Startup age
+        # cannot tell us whether threads are still exiting after Workbook.Close.
+        clock = SimpleNamespace(now=17.7)
+        fake_time = SimpleNamespace(
+            monotonic=lambda: clock.now,
+            sleep=lambda dt: setattr(clock, "now", clock.now + dt),
+        )
+        monkeypatch.setattr(session_module, "time", fake_time)
+        monkeypatch.setattr(session_module, "_REAL_TIME", fake_time)
+        monkeypatch.setattr(session_module, "is_process_running", lambda pid: True)
+        monkeypatch.setattr(session_module, "_REAL_IS_PROCESS_RUNNING", session_module.is_process_running)
+        monkeypatch.setattr(session_module, "open_process_sync_handle", lambda pid: None)
+        monkeypatch.delenv("XLVBA_REJECTED_OPEN_MIN_AGE", raising=False)
+        session = session_module.ExcelSession("macro.xlsm", save_on_exit=False)
+        session.excel_pid = 4242
+        session._excel_ready_monotonic = 0.0
+        session._excel_started_monotonic = -2.5
+
+        def run(name):
+            if raises:
+                raise RuntimeError("macro failed")
+            return False
+
+        session.excel = _fake_excel(Run=run, Quit=lambda: None)
+        assert session._startup_settle_min_age(had_open_workbook=True) == 0.0
+        assert session.run_macro("Calculate")["success"] is not raises
+        floor = session._startup_settle_min_age(had_open_workbook=True)
+        assert floor > 0
+
+        # A thread retires and another appears between samples. Count and CPU
+        # alone would incorrectly mark both intervals quiet.
+        ids = iter([{1, 2}, {1, 2}, {1, 3}])
+        monkeypatch.setattr(session_module, "get_pid_thread_ids", lambda pid: next(ids, {1, 3}))
+        monkeypatch.setattr(
+            session_module, "get_process_times", lambda pid: {"kernel_ms": 0, "user_ms": 0},
+        )
+        monkeypatch.setattr(session, "_pump_shutdown_messages", lambda: None)
+        info = session._settle_startup_before_quit(min_age=floor)
+        assert info["settled_quiet"]
+        assert info["samples"][1]["thread_count_delta"] == 0
+        assert info["samples"][1]["thread_turnover"]
+        assert not info["samples"][1]["quiet"]
+        assert info["consecutive_quiet_samples"] == 6
+        assert info["settle_seconds"] == pytest.approx(2.0)
+
+        quiet = session._settle_startup_before_quit(min_age=floor)
+        assert quiet["settled_quiet"]
+        assert quiet["settle_seconds"] == pytest.approx(0.5)
+
     def test_settle_startup_pumps_sta_waits_for_age_floor_and_cpu_burst_tail(self, monkeypatch):
         from xlvbatools.core import session as session_module
 
@@ -298,7 +351,7 @@ class TestRejectedOpenShutdownUnit:
             "get_process_times",
             lambda pid: next(cpu_iter, {"kernel_ms": 325.0, "user_ms": 735.0}),
         )
-        monkeypatch.setattr(session_module, "get_pid_thread_count", lambda pid: 76)
+        monkeypatch.setattr(session_module, "get_pid_thread_ids", lambda pid: frozenset(range(76)))
 
         session = session_module.ExcelSession("invalid.xlsm")
         session.excel_pid = 9999
@@ -350,7 +403,7 @@ class TestRejectedOpenShutdownUnit:
         # Thread count changes on sample 2 even though CPU delta is 0ms -> triggers burst_detected.
         tc_iter = iter([74, 74, 76, 76, 76, 76, 76, 76, 76])
         monkeypatch.setattr(
-            session_module, "get_pid_thread_count", lambda pid: next(tc_iter, 76),
+            session_module, "get_pid_thread_ids", lambda pid: frozenset(range(next(tc_iter, 76))),
         )
 
         session = session_module.ExcelSession("invalid.xlsm")
@@ -377,7 +430,7 @@ class TestRejectedOpenShutdownUnit:
             return {"kernel_ms": cpu_counter["v"], "user_ms": 0.0}
 
         monkeypatch.setattr(session_module, "get_process_times", hot_cpu)
-        monkeypatch.setattr(session_module, "get_pid_thread_count", lambda pid: 76)
+        monkeypatch.setattr(session_module, "get_pid_thread_ids", lambda pid: frozenset(range(76)))
         timed = session._settle_startup_before_quit(
             min_age=6.8, max_burst_tail=0.75, monitor_lead_seconds=0.0,
         )
@@ -630,9 +683,10 @@ class TestRejectedOpenShutdownLive:
         assert len(pids) == 3
 
     def test_rejected_open_mixed_with_valid_macro_workflows(
-        self, runtime_error_workbook, tmp_path,
+        self, runtime_error_workbook, tmp_path, monkeypatch,
     ):
         """Concurrent valid macro workflows and rejected opens all shut down cleanly."""
+        monkeypatch.delenv("XLVBA_REJECTED_OPEN_MIN_AGE", raising=False)
         valid_paths = []
         for idx in range(2):
             p = tmp_path / f"valid_wf_{idx}.xlsm"
@@ -670,6 +724,7 @@ class TestRejectedOpenShutdownLive:
                 cleanup = fut.result(timeout=240)
                 assert cleanup.is_clean
                 assert cleanup.force_terminated is False
+                assert cleanup.details["startup_settle_seconds"] > 0
             for (p, sha), fut in zip(damaged_paths, bad_futs, strict=True):
                 res = fut.result(timeout=180)
                 _assert_clean_rejected_open(res, expected_path=p, expected_sha256=sha)
