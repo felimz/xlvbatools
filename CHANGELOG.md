@@ -6,6 +6,15 @@ All notable changes are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-21
+
+### Fixed
+
+- After closing a workbook that ran a macro, xlvbatools now checks Excel
+  for background activity even in long sessions. This includes macros
+  that raised an error. The check detects thread replacements that leave
+  the total count unchanged. Operation and shutdown timeouts are unchanged.
+
 ## [1.6.0] - 2026-12-21
 
 ### Fixed

@@ -48,7 +48,7 @@ from xlvbatools.core._shutdown_diagnostics import (
     collect_process_snapshot,
     compute_snapshot_delta,
     get_office_module_versions,
-    get_pid_thread_count,
+    get_pid_thread_ids,
     get_process_times,
     rejected_open_min_age_seconds,
     shutdown_diagnostics_enabled,
@@ -257,6 +257,7 @@ class ExcelSession:
         self._workbook_open_seconds: Optional[float] = None
         self._init_delay_seconds: Optional[float] = None
         self._open_failed: bool = False
+        self._macro_invoked = False
         self._last_quiet_monotonic: Optional[float] = None
         self._last_non_quiet_monotonic: Optional[float] = None
 
@@ -416,9 +417,9 @@ class ExcelSession:
           been live for ~1.7s post-startup; settle to
           ``rejected_open_min_age_seconds()`` (default 6.8s post-startup, ~8.5s
           total) plus a bounded CPU-burst-tail quiet check.
-        - When a workbook opened normally, normal workflows already exceed the
-          short-session floor (5.5s post-startup) and incur 0.0s overhead; only
-          ultra-short sessions (< 5.5s post-startup) settle past the burst.
+        - An opened workbook uses the short-session floor (5.5s). Past that
+          floor only macro sessions still need a post-close quiet check. VBE
+          teardown can overlap thread exits long after startup has finished.
         """
         origin = self._excel_ready_monotonic or self._excel_started_monotonic
         if not (
@@ -443,7 +444,7 @@ class ExcelSession:
             self.exit_grace_period,
         )
         post_startup_age = max(0.0, time.monotonic() - origin)
-        if post_startup_age < short_floor:
+        if self._macro_invoked or post_startup_age < short_floor:
             return short_floor
         return 0.0
 
@@ -458,16 +459,16 @@ class ExcelSession:
         post_burst_quiet_samples: int = 6,
         monitor_lead_seconds: float = 1.5,
     ) -> dict[str, Any]:
-        """Wait for deferred Office startup bursts to finish before Quit.
+        """Check for Office startup or post-macro activity before Quit.
 
         Runs *before* acquiring ``ShutdownGate`` so concurrent workers settle
         in parallel without holding the cross-process shutdown mutex. Pumps STA
         messages and exits early if the owned Excel process exits on its own.
 
         Monitoring begins ``monitor_lead_seconds`` before ``min_age`` (zero
-        extra latency on already-quiet sessions). Each sample checks both CPU
-        delta (``<= quiet_cpu_ms``) and thread-count stability. If any burst or
-        thread-count transition is observed, ``post_burst_quiet_samples``
+        extra latency if already quiet at the floor). Each sample checks both
+        CPU delta (``<= quiet_cpu_ms``) and thread identity stability. If any
+        burst or thread turnover is observed, ``post_burst_quiet_samples``
         consecutive quiet intervals (default 1.5s) are required before Quit so
         a brief 250ms lull inside a multi-phase Office burst does not trigger a
         premature ``MsoUninit`` collision.
@@ -489,7 +490,9 @@ class ExcelSession:
         )
         age_before = max(0.0, settle_started - origin)
         process_age_before = max(0.0, settle_started - process_origin)
-        target_deadline = origin + max(0.0, min_age)
+        # For long macro sessions the startup floor and even its entire tail
+        # can precede Workbook.Close. Sample from close in that case.
+        target_deadline = max(settle_started, origin + max(0.0, min_age))
         tail_deadline = target_deadline + max(0.0, max_burst_tail)
         monitor_start = max(
             settle_started, target_deadline - max(0.0, monitor_lead_seconds),
@@ -565,7 +568,7 @@ class ExcelSession:
                 if prev_times is not None:
                     cpu_sampling_available = True
                     prev_cpu = float(prev_times["kernel_ms"]) + float(prev_times["user_ms"])
-                    prev_tc = get_pid_thread_count(self.excel_pid)
+                    prev_threads = get_pid_thread_ids(self.excel_pid)
                     while time.monotonic() < tail_deadline:
                         sample_end = min(tail_deadline, time.monotonic() + sample_interval)
                         if not _wait_slice(sample_end):
@@ -579,21 +582,22 @@ class ExcelSession:
                         cur_cpu = float(cur_times["kernel_ms"]) + float(cur_times["user_ms"])
                         delta_cpu = max(0.0, cur_cpu - prev_cpu)
                         prev_cpu = cur_cpu
-                        cur_tc = get_pid_thread_count(self.excel_pid)
+                        threads = get_pid_thread_ids(self.excel_pid)
+                        cur_tc = len(threads) if threads is not None else None
                         tc_delta: Optional[int] = (
-                            (cur_tc - prev_tc)
-                            if (cur_tc is not None and prev_tc is not None)
+                            cur_tc - len(prev_threads)
+                            if cur_tc is not None and prev_threads is not None
                             else None
                         )
-                        prev_tc = cur_tc
+                        # An exiting thread can be replaced between samples
+                        # without changing the count or consuming much CPU.
+                        turnover = tc_delta is not None and threads != prev_threads
+                        prev_threads = threads
                         burst_tail_polls += 1
                         if now >= target_deadline:
                             post_floor_polls += 1
                         last_delta_cpu_ms = round(delta_cpu, 3)
-                        is_quiet = bool(
-                            delta_cpu <= quiet_cpu_ms
-                            and (tc_delta is None or tc_delta == 0)
-                        )
+                        is_quiet = delta_cpu <= quiet_cpu_ms and not turnover
                         if is_quiet:
                             consecutive_quiet += 1
                             last_quiet_monotonic = now
@@ -608,6 +612,7 @@ class ExcelSession:
                                 "delta_cpu_ms": last_delta_cpu_ms,
                                 "thread_count": cur_tc,
                                 "thread_count_delta": tc_delta,
+                                "thread_turnover": turnover,
                                 "quiet": is_quiet,
                                 "consecutive_quiet_samples": consecutive_quiet,
                             })
@@ -673,6 +678,7 @@ class ExcelSession:
             raise FileNotFoundError(f"Workbook not found: {self.workbook_path}")
 
         self._initialize_com()
+        self._macro_invoked = False
 
         if self.kill_on_enter:
             if is_excel_running():
@@ -1416,6 +1422,8 @@ class ExcelSession:
 
         t0 = time.monotonic()
         try:
+            # Run can enter VBA and then raise. Both paths need the check.
+            self._macro_invoked = True
             raw_value = self.excel.Run(macro_name)
             try:
                 returned = {"return_value": _macro_value(raw_value)}
