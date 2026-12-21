@@ -683,7 +683,9 @@ class ExcelSession:
 
     def _acquire_shutdown_gate(self, gate: ShutdownGate, timeout: float) -> dict[str, Any]:
         """Recheck late Excel bursts while queued, never while holding the mutex."""
-        if not self._macro_invoked or self._last_activity is None or self.excel_pid is None:
+        # Rejected opens can resume Office startup work in the queue too.
+        # Only sessions that performed the initial check have a baseline.
+        if self._last_activity is None or self.excel_pid is None:
             return gate.acquire(timeout, pump=self._pump_shutdown_messages)
 
         pid = self.excel_pid

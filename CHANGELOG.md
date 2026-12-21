@@ -15,7 +15,8 @@ All notable changes are documented here. This project follows
   that raised an error. The check detects thread replacements that leave
   the total count unchanged. If Excel becomes busy again while waiting for
   another worker to quit, xlvbatools checks for quiet again within the
-  original deadline. Operation and shutdown timeouts are unchanged.
+  original deadline. This also covers rejected workbook opens and short
+  sessions. Operation and shutdown timeouts are unchanged.
 
 ## [1.6.0] - 2026-12-21
 

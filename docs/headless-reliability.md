@@ -69,8 +69,9 @@ through `Project`; implementation subpackages are not an alternate public API.
   exit or after 4 seconds, eliminating parallel `MsoAria.dll` / Office
   telemetry teardown contention without serializing workbook work or letting a
   single stalled process block siblings.
-- A macro session can become busy again while waiting for the mutex. During
-  that wait, the worker samples CPU and thread IDs as it pumps messages.
+- A session can become busy again while waiting for the mutex, even after
+  Excel rejects a workbook. Workers that sampled activity before the wait
+  keep checking CPU and thread IDs as they pump messages.
   Renewed activity triggers another six-interval quiet check before taking
   the mutex. Each recheck uses at most `5s` of the remaining wait budget.
   See `cleanup.details.shutdown_gate.activity_rechecks` for the trigger,
